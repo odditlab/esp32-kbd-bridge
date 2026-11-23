@@ -6,6 +6,8 @@
 #include "ble_kbd.h"
 
 #include <string.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_hidd.h"
@@ -14,16 +16,41 @@
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
 #include "host/util/util.h"
+#include "host/ble_store.h"
+#include "services/gap/ble_svc_gap.h"
 
 #define REPORT_ID_KEYBOARD 1
 
+/*
+ * 블루투스 HID 기기는 배터리 잔량을 알려 주는데 기본값이 0%라 윈도우가 경고를 띄운다.
+ * 이 보드는 USB 전원으로 동작하므로 항상 100%로 알린다.
+ */
+#define REPORTED_BATTERY_PERCENT 100
+
 /* 예제의 광고는 180초 뒤 스스로 멈춘다. 이 주기로 확인해 다시 켠다. */
 #define ADV_CHECK_PERIOD_US (20 * 1000 * 1000)
+
+/* 슬롯 전환 때 기존 연결이 끊기기를 기다리는 최대 시간 */
+#define DISCONNECT_WAIT_MS 2000
 
 static const char *TAG = "ble_kbd";
 
 static esp_hidd_dev_t *s_hid_dev;
 static volatile bool s_connected;
+
+/* 슬롯 전환 중에는 자동 광고 재시작을 막는다 */
+static volatile bool s_switching;
+static volatile int s_slot;
+static volatile uint16_t s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+/* 현재 슬롯의 주소가 컨트롤러에 적용되었는지. 적용되지 않았으면 광고하지 않는다. */
+static volatile bool s_addr_ready;
+static SemaphoreHandle_t s_disconnect_sem;
+/* 광고 시작과 슬롯 전환은 여러 태스크(이벤트, 타이머, 버튼)에서 부르므로 한 번에 하나만 들어오게 한다 */
+static SemaphoreHandle_t s_adv_mutex;
+static struct ble_gap_event_listener s_gap_listener;
+
+/* esp_hid_gap.c에 추가한 변수: 광고와 연결에 쓰는 우리 쪽 주소 종류 */
+extern uint8_t esp_hid_gap_own_addr_type;
 
 /* 표준 6키 키보드 리포트: 조합키 8비트, 예약 1바이트, LED 출력 5비트, 키 6개 */
 static const uint8_t s_report_map[] = {
@@ -66,11 +93,49 @@ static esp_hid_raw_report_map_t s_report_maps[] = {
     {.data = s_report_map, .len = sizeof(s_report_map)},
 };
 
-/* 연결되어 있지 않고 광고도 꺼져 있으면 다시 광고를 시작한다 */
-static void ensure_advertising(void)
+/*
+ * 슬롯에 맞는 블루투스 주소를 고른다.
+ * 슬롯 0은 보드의 원래(공개) 주소를 쓰고, 나머지는 거기서 만든 고정 임의 주소를 쓴다.
+ * 주소가 다르면 상대 기기는 서로 다른 키보드로 인식하므로, 슬롯마다 다른 기기를 페어링할 수 있다.
+ * 광고 중이거나 연결된 상태에서는 부르면 안 된다.
+ */
+static esp_err_t apply_slot_address(int slot)
 {
-    if (s_hid_dev == NULL || esp_hidd_dev_connected(s_hid_dev) || ble_gap_adv_active()) {
+    if (slot == 0) {
+        esp_hid_gap_own_addr_type = BLE_OWN_ADDR_PUBLIC;
+        return ESP_OK;
+    }
+
+    uint8_t addr[6];
+    int rc = ble_hs_id_copy_addr(BLE_ADDR_PUBLIC, addr, NULL);
+    if (rc != 0) {
+        ESP_LOGE(TAG, "공개 주소 읽기 실패: %d", rc);
+        return ESP_FAIL;
+    }
+    addr[0] += (uint8_t)slot;
+    addr[5] |= 0xC0; /* 최상위 두 비트가 11이면 고정 임의 주소 */
+
+    rc = ble_hs_id_set_rnd(addr);
+    if (rc != 0) {
+        ESP_LOGE(TAG, "슬롯 주소 설정 실패: %d", rc);
+        return ESP_FAIL;
+    }
+    esp_hid_gap_own_addr_type = BLE_OWN_ADDR_RANDOM;
+    return ESP_OK;
+}
+
+/* s_adv_mutex를 잡은 상태에서 부른다. 조건이 맞으면 현재 슬롯의 주소로 광고를 시작한다. */
+static void start_advertising_locked(void)
+{
+    if (s_switching || s_conn_handle != BLE_HS_CONN_HANDLE_NONE || ble_gap_adv_active()) {
         return;
+    }
+    /* 주소 적용이 실패한 적이 있으면 다시 시도한다. 엉뚱한 슬롯의 주소로는 광고하지 않는다. */
+    if (!s_addr_ready) {
+        s_addr_ready = apply_slot_address(s_slot) == ESP_OK;
+        if (!s_addr_ready) {
+            return;
+        }
     }
     esp_err_t err = esp_hid_ble_gap_adv_start();
     if (err != ESP_OK) {
@@ -78,9 +143,40 @@ static void ensure_advertising(void)
     }
 }
 
+/* 연결되어 있지 않고 광고도 꺼져 있으면 다시 광고를 시작한다 */
+static void ensure_advertising(void)
+{
+    if (s_hid_dev == NULL) {
+        return;
+    }
+    xSemaphoreTake(s_adv_mutex, portMAX_DELAY);
+    start_advertising_locked();
+    xSemaphoreGive(s_adv_mutex);
+}
+
 static void adv_check_timer_cb(void *arg)
 {
     ensure_advertising();
+}
+
+/* 연결 핸들을 추적한다. 슬롯 전환 때 현재 연결을 끊는 데 필요하다. */
+static int gap_listener_cb(struct ble_gap_event *event, void *arg)
+{
+    switch (event->type) {
+    case BLE_GAP_EVENT_CONNECT:
+        if (event->connect.status == 0) {
+            s_conn_handle = event->connect.conn_handle;
+        }
+        break;
+    case BLE_GAP_EVENT_DISCONNECT:
+        s_connected = false;
+        s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+        xSemaphoreGive(s_disconnect_sem);
+        break;
+    default:
+        break;
+    }
+    return 0;
 }
 
 static void hidd_event_callback(void *handler_args, esp_event_base_t base, int32_t id, void *event_data)
@@ -89,7 +185,7 @@ static void hidd_event_callback(void *handler_args, esp_event_base_t base, int32
 
     switch ((esp_hidd_event_t)id) {
     case ESP_HIDD_START_EVENT:
-        ESP_LOGI(TAG, "시작됨, 페어링 대기(광고) 시작");
+        ESP_LOGI(TAG, "시작됨, 슬롯 %d에서 페어링 대기(광고) 시작", s_slot + 1);
         ensure_advertising();
         break;
     case ESP_HIDD_CONNECT_EVENT:
@@ -97,8 +193,8 @@ static void hidd_event_callback(void *handler_args, esp_event_base_t base, int32
         ESP_LOGI(TAG, "상대 기기 연결됨");
         break;
     case ESP_HIDD_DISCONNECT_EVENT:
-        ESP_LOGI(TAG, "상대 기기 연결 끊김, 다시 광고 시작");
-        s_connected = false;
+        /* s_connected는 gap_listener_cb가 이미 내렸다. 여기서 내리면 새 연결의 상태를 지울 수 있다. */
+        ESP_LOGI(TAG, "상대 기기 연결 끊김");
         ensure_advertising();
         break;
     case ESP_HIDD_OUTPUT_EVENT:
@@ -118,8 +214,16 @@ static void hidd_event_callback(void *handler_args, esp_event_base_t base, int32
  */
 void ble_hid_task_start_up(void)
 {
+    /* 암호화가 실패했을 때도 불리므로, 실제로 암호화된 연결인지 확인한다 */
+    struct ble_gap_conn_desc desc;
+    if (ble_gap_conn_find(s_conn_handle, &desc) != 0 || !desc.sec_state.encrypted) {
+        ESP_LOGW(TAG, "암호화되지 않은 연결, 입력을 보내지 않음");
+        return;
+    }
     ESP_LOGI(TAG, "암호화 연결 완료, 입력 전송 시작");
     s_connected = true;
+    /* 연결된 기기에 잔량을 다시 알린다 */
+    esp_hidd_dev_battery_set(s_hid_dev, REPORTED_BATTERY_PERCENT);
 }
 
 static void nimble_host_task(void *param)
@@ -130,8 +234,18 @@ static void nimble_host_task(void *param)
 
 void ble_store_config_init(void);
 
-esp_err_t ble_kbd_start(const char *device_name)
+esp_err_t ble_kbd_start(const char *device_name, int slot)
 {
+    if (slot < 0 || slot >= BLE_KBD_SLOT_COUNT) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    s_slot = slot;
+    s_disconnect_sem = xSemaphoreCreateBinary();
+    s_adv_mutex = xSemaphoreCreateMutex();
+    if (!s_disconnect_sem || !s_adv_mutex) {
+        return ESP_ERR_NO_MEM;
+    }
+
     esp_err_t err = esp_hid_gap_init(HID_DEV_MODE);
     if (err != ESP_OK) {
         return err;
@@ -162,6 +276,16 @@ esp_err_t ble_kbd_start(const char *device_name)
     if (err != ESP_OK) {
         return err;
     }
+    /*
+     * 연결된 뒤 상대 기기가 읽어 가는 이름(GAP 서비스). 기본값이 "nimble"이라
+     * 설정하지 않으면 검색할 때의 이름과 다르게 표시된다.
+     */
+    if (ble_svc_gap_device_name_set(device_name) != 0) {
+        ESP_LOGW(TAG, "기기 이름 설정 실패");
+    }
+    if (ble_gap_event_listener_register(&s_gap_listener, gap_listener_cb, NULL) != 0) {
+        return ESP_FAIL;
+    }
 
     ble_store_config_init();
     ble_hs_cfg.store_status_cb = ble_store_util_status_rr;
@@ -185,6 +309,95 @@ esp_err_t ble_kbd_start(const char *device_name)
 bool ble_kbd_connected(void)
 {
     return s_connected;
+}
+
+int ble_kbd_slot(void)
+{
+    return s_slot;
+}
+
+/*
+ * 현재 연결을 끊고 광고를 멈춘다. s_adv_mutex를 잡고 s_switching을 켠 상태에서 부른다.
+ * 연결도 광고도 없는 상태가 되면 true. 광고를 멈추는 사이 들어온 연결까지 한 번 더 정리한다.
+ */
+static bool go_idle(void)
+{
+    s_connected = false;
+
+    for (int attempt = 0; attempt < 2; attempt++) {
+        const uint16_t handle = s_conn_handle;
+        if (handle != BLE_HS_CONN_HANDLE_NONE) {
+            xSemaphoreTake(s_disconnect_sem, 0); /* 이전에 남은 신호를 비운다 */
+            if (ble_gap_terminate(handle, BLE_ERR_REM_USER_CONN_TERM) == 0) {
+                xSemaphoreTake(s_disconnect_sem, pdMS_TO_TICKS(DISCONNECT_WAIT_MS));
+            }
+        }
+        if (ble_gap_adv_active()) {
+            ble_gap_adv_stop();
+        }
+        if (s_conn_handle == BLE_HS_CONN_HANDLE_NONE && !ble_gap_adv_active()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+esp_err_t ble_kbd_switch_slot(int slot)
+{
+    if (slot < 0 || slot >= BLE_KBD_SLOT_COUNT) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!s_hid_dev) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    esp_err_t err = ESP_OK;
+    xSemaphoreTake(s_adv_mutex, portMAX_DELAY);
+    s_switching = true;
+
+    if (!go_idle()) {
+        /* 기존 연결이 아직 살아 있다. 슬롯을 바꾸면 표시와 실제 연결이 어긋나므로 그대로 둔다. */
+        ESP_LOGW(TAG, "기존 연결을 끊지 못해 슬롯을 바꾸지 않음");
+        err = ESP_ERR_TIMEOUT;
+    } else if (apply_slot_address(slot) == ESP_OK) {
+        s_slot = slot;
+        s_addr_ready = true;
+        ESP_LOGI(TAG, "슬롯 %d로 전환", slot + 1);
+    } else {
+        /* 새 주소 적용 실패: 슬롯은 그대로 두고, 원래 슬롯의 주소는 광고 전에 다시 적용한다 */
+        s_addr_ready = false;
+        err = ESP_FAIL;
+    }
+
+    s_switching = false;
+    start_advertising_locked();
+    xSemaphoreGive(s_adv_mutex);
+    return err;
+}
+
+esp_err_t ble_kbd_forget_all(void)
+{
+    if (!s_hid_dev) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    esp_err_t err = ESP_OK;
+    xSemaphoreTake(s_adv_mutex, portMAX_DELAY);
+    s_switching = true;
+
+    if (!go_idle()) {
+        ESP_LOGW(TAG, "기존 연결을 끊지 못해 페어링 정보를 지우지 않음");
+        err = ESP_ERR_TIMEOUT;
+    } else {
+        const int rc = ble_store_clear();
+        ESP_LOGW(TAG, "모든 페어링 정보를 지움 (rc=%d)", rc);
+        err = rc == 0 ? ESP_OK : ESP_FAIL;
+    }
+
+    s_switching = false;
+    start_advertising_locked();
+    xSemaphoreGive(s_adv_mutex);
+    return err;
 }
 
 esp_err_t ble_kbd_send_report(const uint8_t *report)

@@ -7,11 +7,27 @@
 /* 블루투스로 내보내는 키보드 입력 리포트의 길이: 조합키 1 + 예약 1 + 키 6 */
 #define BLE_KBD_REPORT_LEN 8
 
-/** 블루투스 키보드를 시작하고 페어링 가능한 상태(광고)로 만든다. */
-esp_err_t ble_kbd_start(const char *device_name);
+/* 기기를 등록할 수 있는 슬롯 수. 슬롯마다 블루투스 주소가 달라 서로 다른 키보드로 보인다. */
+#define BLE_KBD_SLOT_COUNT 3
 
-/** 상대 기기와 연결되어 있는지. */
+/** 블루투스 키보드를 시작하고, 주어진 슬롯(0부터)에서 페어링 가능한 상태(광고)로 만든다. */
+esp_err_t ble_kbd_start(const char *device_name, int slot);
+
+/** 암호화 연결까지 끝나 입력을 보낼 수 있는 상태인지. */
 bool ble_kbd_connected(void);
+
+/** 현재 슬롯 (0부터). */
+int ble_kbd_slot(void);
+
+/**
+ * 다른 슬롯으로 바꾼다. 현재 연결을 끊고 그 슬롯의 주소로 광고를 시작한다.
+ * 그 슬롯에 페어링된 기기가 있으면 그 기기가 다시 연결해 온다.
+ * 한 번에 한 태스크에서만 불러야 한다.
+ */
+esp_err_t ble_kbd_switch_slot(int slot);
+
+/** 모든 슬롯의 페어링 정보를 지운다. 상대 기기에서도 등록을 지워야 다시 페어링할 수 있다. */
+esp_err_t ble_kbd_forget_all(void);
 
 /**
  * 키보드 입력 리포트를 상대 기기로 보낸다.

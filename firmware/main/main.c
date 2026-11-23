@@ -2,25 +2,39 @@
  * esp32-kbd-bridge: USB 키보드 입력을 블루투스 키보드 입력으로 그대로 전달한다.
  *
  *   USB 키보드 ──> usb_kbd ──(8바이트 리포트)──> ble_kbd ──> 상대 기기
+ *
+ * BOOT 버튼: 짧게 누르면 다음 슬롯으로 전환, 길게 누르면 모든 페어링 삭제.
  */
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "driver/gpio.h"
 #include "esp_err.h"
 #include "esp_log.h"
+#include "nvs.h"
 #include "nvs_flash.h"
 
 #include "ble_kbd.h"
+#include "status_led.h"
 #include "usb_kbd.h"
 
 _Static_assert(USB_KBD_REPORT_LEN == BLE_KBD_REPORT_LEN, "USB와 BLE 리포트 길이가 같아야 한다");
 
 #define DEVICE_NAME "KBD Bridge"
 
-static const char *TAG = "bridge";
+/* 보드의 BOOT 버튼. 누르면 LOW가 된다. */
+#define BUTTON_GPIO GPIO_NUM_0
+#define BUTTON_POLL_MS 20
+#define BUTTON_DEBOUNCE_MS 40
+#define BUTTON_LONG_PRESS_MS 3000
 
 /* 전송이 실패했을 때 다시 시도하는 횟수와 간격 */
 #define SEND_RETRIES 3
 #define SEND_RETRY_DELAY_MS 10
+
+#define NVS_NAMESPACE "bridge"
+#define NVS_KEY_SLOT "slot"
+
+static const char *TAG = "bridge";
 
 static void on_usb_report(const uint8_t *report)
 {
@@ -43,9 +57,92 @@ static void on_usb_report(const uint8_t *report)
     }
 }
 
+/* 저장된 슬롯을 읽는다. 없거나 범위를 벗어나면 0. */
+static int load_slot(void)
+{
+    nvs_handle_t nvs;
+    uint8_t slot = 0;
+    if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &nvs) != ESP_OK) {
+        return 0;
+    }
+    if (nvs_get_u8(nvs, NVS_KEY_SLOT, &slot) != ESP_OK || slot >= BLE_KBD_SLOT_COUNT) {
+        slot = 0;
+    }
+    nvs_close(nvs);
+    return slot;
+}
+
+static void save_slot(int slot)
+{
+    nvs_handle_t nvs;
+    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &nvs);
+    if (err == ESP_OK) {
+        err = nvs_set_u8(nvs, NVS_KEY_SLOT, (uint8_t)slot);
+        if (err == ESP_OK) {
+            err = nvs_commit(nvs);
+        }
+        nvs_close(nvs);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "슬롯 저장 실패: %s", esp_err_to_name(err));
+    }
+}
+
+static void switch_to_next_slot(void)
+{
+    const int next = (ble_kbd_slot() + 1) % BLE_KBD_SLOT_COUNT;
+    esp_err_t err = ble_kbd_switch_slot(next);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "슬롯 전환 실패: %s", esp_err_to_name(err));
+        return;
+    }
+    save_slot(next);
+}
+
+static void button_task(void *arg)
+{
+    int held_ms = 0;
+    bool long_press_done = false;
+
+    while (true) {
+        const bool pressed = gpio_get_level(BUTTON_GPIO) == 0;
+        if (pressed) {
+            held_ms += BUTTON_POLL_MS;
+            if (held_ms >= BUTTON_LONG_PRESS_MS && !long_press_done) {
+                long_press_done = true;
+                ble_kbd_forget_all();
+            }
+        } else {
+            if (held_ms >= BUTTON_DEBOUNCE_MS && !long_press_done) {
+                switch_to_next_slot();
+            }
+            held_ms = 0;
+            long_press_done = false;
+        }
+        vTaskDelay(pdMS_TO_TICKS(BUTTON_POLL_MS));
+    }
+}
+
+static esp_err_t button_start(void)
+{
+    const gpio_config_t config = {
+        .pin_bit_mask = BIT64(BUTTON_GPIO),
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+    };
+    esp_err_t err = gpio_config(&config);
+    if (err != ESP_OK) {
+        return err;
+    }
+    if (xTaskCreate(button_task, "button", 4096, NULL, 3, NULL) != pdTRUE) {
+        return ESP_ERR_NO_MEM;
+    }
+    return ESP_OK;
+}
+
 void app_main(void)
 {
-    /* 블루투스 페어링 정보가 NVS에 저장된다 */
+    /* 블루투스 페어링 정보와 현재 슬롯이 NVS에 저장된다 */
     esp_err_t err = nvs_flash_init();
     if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         ESP_ERROR_CHECK(nvs_flash_erase());
@@ -53,7 +150,14 @@ void app_main(void)
     }
     ESP_ERROR_CHECK(err);
 
-    ESP_ERROR_CHECK(ble_kbd_start(DEVICE_NAME));
+    const int slot = load_slot();
+    ESP_ERROR_CHECK(ble_kbd_start(DEVICE_NAME, slot));
     ESP_ERROR_CHECK(usb_kbd_start(on_usb_report));
-    ESP_LOGI(TAG, "준비됨: 블루투스 이름 \"%s\"", DEVICE_NAME);
+    ESP_ERROR_CHECK(button_start());
+
+    /* LED는 없어도 동작에 지장이 없으므로 실패해도 계속한다 */
+    if (status_led_start() != ESP_OK) {
+        ESP_LOGW(TAG, "상태 LED 없이 계속함");
+    }
+    ESP_LOGI(TAG, "준비됨: 블루투스 이름 \"%s\", 슬롯 %d", DEVICE_NAME, slot + 1);
 }

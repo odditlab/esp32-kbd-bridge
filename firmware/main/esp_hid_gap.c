@@ -2,6 +2,9 @@
  * SPDX-FileCopyrightText: 2021-2025 Espressif Systems (Shanghai) CO LTD
  *
  * SPDX-License-Identifier: Unlicense OR CC0-1.0
+ *
+ * esp32-kbd-bridge: ESP-IDF v5.5.3 예제 examples/bluetooth/esp_hid_device 에서 가져왔다.
+ * 바꾼 곳은 한 군데다: 광고에 쓰는 주소 종류(esp_hid_gap_own_addr_type).
  */
 
 
@@ -922,6 +925,9 @@ nimble_hid_gap_event(struct ble_gap_event *event, void *arg)
     }
     return 0;
 }
+/* esp32-kbd-bridge 수정: 슬롯마다 다른 주소로 광고할 수 있게 주소 종류를 변수로 뺐다 */
+uint8_t esp_hid_gap_own_addr_type = BLE_OWN_ADDR_PUBLIC;
+
 esp_err_t esp_hid_ble_gap_adv_start(void)
 {
     int rc;
@@ -940,7 +946,7 @@ esp_err_t esp_hid_ble_gap_adv_start(void)
     adv_params.disc_mode = BLE_GAP_DISC_MODE_GEN;
     adv_params.itvl_min = BLE_GAP_ADV_ITVL_MS(30);/* Recommended interval 30ms to 50ms */
     adv_params.itvl_max = BLE_GAP_ADV_ITVL_MS(50);
-    rc = ble_gap_adv_start(BLE_OWN_ADDR_PUBLIC, NULL, adv_duration_ms,
+    rc = ble_gap_adv_start(esp_hid_gap_own_addr_type, NULL, adv_duration_ms,
                            &adv_params, nimble_hid_gap_event, NULL);
     if (rc != 0) {
         MODLOG_DFLT(ERROR, "error enabling advertisement; rc=%d\n", rc);
