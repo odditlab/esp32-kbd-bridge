@@ -119,11 +119,28 @@ static void device_callback(hid_host_device_handle_t handle,
     }
 }
 
+/*
+ * 새 USB 장치가 붙을 때마다 불린다. 지금은 어떤 장치가 붙었는지 기록만 하고 모두 받아들인다.
+ *
+ * ESP32-S3는 USB 통로(호스트 채널)가 8개뿐이고 장치마다 최소 1개를 계속 차지한다.
+ * 그래서 허브 내장 랜 어댑터 같은 장치를 여기서 거절해 통로를 아끼려 했지만,
+ * ESP-IDF v5.5.3에서는 허브 뒤의 장치를 거절하면 그 허브의 다음 포트가 더는 처리되지 않았다
+ * (랜 어댑터 다음 포트의 키보드가 인식되지 않음). 그래서 거절하지 않는다.
+ */
+static bool enum_filter(const usb_device_desc_t *desc, uint8_t *config_value)
+{
+    ESP_LOGI(TAG, "USB 장치 %04x:%04x 클래스=0x%02x 구성=%d개",
+             desc->idVendor, desc->idProduct, desc->bDeviceClass, desc->bNumConfigurations);
+    *config_value = 1;
+    return true;
+}
+
 static void usb_lib_task(void *arg)
 {
     const usb_host_config_t host_config = {
         .skip_phy_setup = false,
         .intr_flags = ESP_INTR_FLAG_LEVEL1,
+        .enum_filter_cb = enum_filter,
     };
     ESP_ERROR_CHECK(usb_host_install(&host_config));
     xTaskNotifyGive((TaskHandle_t)arg);
