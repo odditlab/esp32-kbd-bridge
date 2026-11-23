@@ -1,5 +1,5 @@
 /*
- * USB 쪽: 키보드를 호스트로서 읽는다.
+ * USB 쪽: 키보드와 마우스를 호스트로서 읽는다.
  * ESP-IDF 예제 examples/peripherals/usb/host/hid 의 흐름을 따른다.
  */
 #include "usb_kbd.h"
@@ -13,6 +13,16 @@
 #include "usb/hid_host.h"
 #include "usb/hid_usage_keyboard.h"
 
+/* 동시에 열어 둘 수 있는 HID 인터페이스 수 (키보드와 마우스를 합쳐서) */
+#define MAX_OPEN_IFACES 4
+
+/* 한 번에 모아서 처리하는 새 인터페이스 수와, 더 오는지 기다리는 시간 */
+#define MAX_PENDING_IFACES 8
+#define IFACE_BATCH_WAIT_MS 300
+
+/* 해석할 리포트 디스크립터의 최대 길이. 더 길면 앞부분만 본다. */
+#define MAX_REPORT_DESC_LEN 512
+
 static const char *TAG = "usb_kbd";
 
 typedef struct {
@@ -20,20 +30,79 @@ typedef struct {
     hid_host_driver_event_t event;
 } device_event_t;
 
-static usb_kbd_report_cb_t s_report_cb;
-static QueueHandle_t s_event_queue;
+/* 새로 나타났지만 아직 처리하지 않은 인터페이스 */
+typedef struct {
+    hid_host_device_handle_t handle;
+    hid_host_dev_params_t params;
+} pending_iface_t;
 
-/* 열린 인터페이스에서 오는 이벤트 (입력 리포트, 분리 등) */
+/* 열어 둔 인터페이스 하나 */
+typedef struct {
+    volatile bool used;
+    hid_host_device_handle_t handle;
+    uint8_t addr; /* USB 장치 주소. 같은 장치의 인터페이스끼리는 같다 */
+    bool is_mouse;
+    hid_mouse_layout_t layout; /* is_mouse일 때 리포트 형식 */
+} open_iface_t;
+
+static usb_kbd_report_cb_t s_report_cb;
+static usb_mouse_event_cb_t s_mouse_cb;
+static QueueHandle_t s_event_queue;
+static open_iface_t s_ifaces[MAX_OPEN_IFACES];
+
+static open_iface_t *alloc_iface(void)
+{
+    for (int i = 0; i < MAX_OPEN_IFACES; i++) {
+        if (!s_ifaces[i].used) {
+            return &s_ifaces[i];
+        }
+    }
+    return NULL;
+}
+
+/*
+ * 키가 눌린 채로 분리되어도 상대 기기에 눌린 상태가 남지 않게 "모두 뗌"을 보낸다.
+ * 실제로 쓰던 인터페이스일 때만 보낸다. 확인만 하고 닫는 인터페이스에서 보내면
+ * 다른 마우스나 키보드가 누르고 있던 버튼까지 떼어 버린다.
+ */
+static void send_released(const open_iface_t *iface)
+{
+    if (!iface->used) {
+        return;
+    }
+    if (iface->is_mouse) {
+        const hid_mouse_event_t released = {0};
+        if (s_mouse_cb) {
+            s_mouse_cb(&released);
+        }
+    } else {
+        const uint8_t released[USB_KBD_REPORT_LEN] = {0};
+        if (s_report_cb) {
+            s_report_cb(released);
+        }
+    }
+}
+
+/* 열린 인터페이스에서 오는 이벤트 (입력 리포트, 분리 등). arg는 open_iface_t */
 static void interface_callback(hid_host_device_handle_t handle,
                                const hid_host_interface_event_t event,
                                void *arg)
 {
+    open_iface_t *iface = (open_iface_t *)arg;
     uint8_t data[64] = {0};
     size_t length = 0;
 
     switch (event) {
     case HID_HOST_INTERFACE_EVENT_INPUT_REPORT:
         if (hid_host_device_get_raw_input_report_data(handle, data, sizeof(data), &length) != ESP_OK) {
+            return;
+        }
+        if (iface->is_mouse) {
+            hid_mouse_event_t mouse_event;
+            /* 같은 인터페이스로 오는 다른 리포트(미디어 키 등)는 decode가 걸러낸다 */
+            if (s_mouse_cb && hid_mouse_decode(&iface->layout, data, length, &mouse_event)) {
+                s_mouse_cb(&mouse_event);
+            }
             return;
         }
         /* 부트 프로토콜 리포트는 정확히 8바이트다. 다른 형식은 잘못 해석될 수 있어 버린다. */
@@ -45,16 +114,15 @@ static void interface_callback(hid_host_device_handle_t handle,
             s_report_cb(data);
         }
         break;
-    case HID_HOST_INTERFACE_EVENT_DISCONNECTED: {
-        ESP_LOGI(TAG, "키보드 분리됨");
-        /* 눌린 채로 뽑혀도 키가 계속 눌린 상태로 남지 않게 빈 리포트를 보낸다 */
-        const uint8_t released[USB_KBD_REPORT_LEN] = {0};
-        if (s_report_cb) {
-            s_report_cb(released);
+    case HID_HOST_INTERFACE_EVENT_DISCONNECTED:
+        /* 확인만 하고 닫는 인터페이스(used가 아님)에서도 이 이벤트가 온다 */
+        if (iface->used) {
+            ESP_LOGI(TAG, "%s 분리됨", iface->is_mouse ? "마우스" : "키보드");
         }
+        send_released(iface);
         hid_host_device_close(handle);
+        iface->used = false;
         break;
-    }
     case HID_HOST_INTERFACE_EVENT_TRANSFER_ERROR:
         ESP_LOGW(TAG, "전송 오류");
         break;
@@ -63,25 +131,30 @@ static void interface_callback(hid_host_device_handle_t handle,
     }
 }
 
-/* 새 HID 인터페이스가 나타났을 때: 부트 키보드만 연다 */
-static void handle_device_event(hid_host_device_handle_t handle, hid_host_driver_event_t event)
+static bool device_has_open_mouse(uint8_t addr)
 {
-    if (event != HID_HOST_DRIVER_EVENT_CONNECTED) {
-        return;
+    for (int i = 0; i < MAX_OPEN_IFACES; i++) {
+        if (s_ifaces[i].used && s_ifaces[i].is_mouse && s_ifaces[i].addr == addr) {
+            return true;
+        }
     }
+    return false;
+}
 
-    hid_host_dev_params_t params;
-    if (hid_host_device_get_params(handle, &params) != ESP_OK) {
+static void open_keyboard(hid_host_device_handle_t handle, uint8_t addr)
+{
+    open_iface_t *iface = alloc_iface();
+    if (!iface) {
+        ESP_LOGW(TAG, "열 수 있는 인터페이스 수를 넘어 키보드를 건너뜀");
         return;
     }
-    if (params.sub_class != HID_SUBCLASS_BOOT_INTERFACE || params.proto != HID_PROTOCOL_KEYBOARD) {
-        ESP_LOGI(TAG, "키보드가 아닌 HID 인터페이스는 건너뜀 (proto=%d)", params.proto);
-        return;
-    }
+    iface->handle = handle;
+    iface->addr = addr;
+    iface->is_mouse = false;
 
     const hid_host_device_config_t config = {
         .callback = interface_callback,
-        .callback_arg = NULL,
+        .callback_arg = iface,
     };
     esp_err_t err = hid_host_device_open(handle, &config);
     if (err != ESP_OK) {
@@ -99,13 +172,112 @@ static void handle_device_event(hid_host_device_handle_t handle, hid_host_driver
         ESP_LOGW(TAG, "idle 설정 실패: %s", esp_err_to_name(err));
     }
 
+    iface->used = true;
     err = hid_host_device_start(handle);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "키보드 시작 실패: %s", esp_err_to_name(err));
+        iface->used = false;
         hid_host_device_close(handle);
         return;
     }
     ESP_LOGI(TAG, "키보드 연결됨");
+}
+
+/*
+ * 마우스라고 알려 온 인터페이스를 열어 본다. 실제 마우스여서 열어 두었으면 true.
+ * 인터페이스의 종류 표시는 믿을 수 없다 (FC750R은 미디어 키용 인터페이스를 마우스로 표시한다).
+ * 그래서 리포트 디스크립터에 실제로 마우스(X, Y 값)가 있을 때만 마우스로 쓴다.
+ */
+static bool try_open_mouse(hid_host_device_handle_t handle, uint8_t addr)
+{
+    open_iface_t *iface = alloc_iface();
+    if (!iface) {
+        ESP_LOGW(TAG, "열 수 있는 인터페이스 수를 넘어 마우스를 건너뜀");
+        return false;
+    }
+    iface->handle = handle;
+    iface->addr = addr;
+    iface->is_mouse = true;
+
+    const hid_host_device_config_t config = {
+        .callback = interface_callback,
+        .callback_arg = iface,
+    };
+    esp_err_t err = hid_host_device_open(handle, &config);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "마우스 표시 인터페이스를 열지 못함 (USB 통로 부족일 수 있음): %s", esp_err_to_name(err));
+        return false;
+    }
+
+    /*
+     * 디스크립터는 HID 드라이버가 가진 메모리다. 해석하는 사이 장치가 뽑히면 해제되므로
+     * 먼저 우리 버퍼로 복사한다. 이 함수는 한 태스크에서만 불리므로 static 버퍼를 쓴다.
+     */
+    static uint8_t desc_copy[MAX_REPORT_DESC_LEN];
+    size_t desc_len = 0;
+    const uint8_t *desc = hid_host_get_report_descriptor(handle, &desc_len);
+    if (desc) {
+        desc_len = desc_len < sizeof(desc_copy) ? desc_len : sizeof(desc_copy);
+        memcpy(desc_copy, desc, desc_len);
+    }
+    if (!desc || !hid_mouse_parse_descriptor(desc_copy, desc_len, &iface->layout)) {
+        ESP_LOGI(TAG, "마우스로 표시됐지만 마우스가 아닌 인터페이스는 건너뜀");
+        hid_host_device_close(handle);
+        return false;
+    }
+    ESP_LOGI(TAG, "마우스 형식: 버튼 %d개, X %d비트, Y %d비트, 휠 %d비트, 리포트 ID %s",
+             iface->layout.buttons.bits, iface->layout.x.bits, iface->layout.y.bits,
+             iface->layout.wheel.bits, iface->layout.has_report_id ? "있음" : "없음");
+
+    /* 디스크립터에 적힌 형식(리포트 프로토콜)으로 받는다. 대부분 기본값이라 실패해도 계속한다. */
+    err = hid_class_request_set_protocol(handle, HID_REPORT_PROTOCOL_REPORT);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "마우스 프로토콜 설정 실패: %s", esp_err_to_name(err));
+    }
+
+    iface->used = true;
+    err = hid_host_device_start(handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "마우스 시작 실패: %s", esp_err_to_name(err));
+        iface->used = false;
+        hid_host_device_close(handle);
+        return false;
+    }
+    ESP_LOGI(TAG, "마우스 연결됨");
+    return true;
+}
+
+/*
+ * 새로 나타난 HID 인터페이스 묶음을 처리한다.
+ *
+ * 한 장치의 인터페이스들은 거의 동시에 나타난다. 마우스 후보를 먼저 열어 보고,
+ * 그 장치에 실제 마우스가 있으면 같은 장치의 키보드 인터페이스는 열지 않는다
+ * (무선 수신기처럼 둘 다 가진 장치는 마우스만 쓴다. USB 통로가 8개뿐이라
+ * 둘 다 열면 다른 키보드가 들어올 자리가 없어진다).
+ * 마우스 후보를 먼저 보는 이유: 키보드를 먼저 열면 통로가 차서 마우스를 확인조차 못 한다.
+ */
+static void process_new_interfaces(const pending_iface_t *pending, int count)
+{
+    for (int i = 0; i < count; i++) {
+        if (pending[i].params.proto == HID_PROTOCOL_MOUSE) {
+            try_open_mouse(pending[i].handle, pending[i].params.addr);
+        }
+    }
+    for (int i = 0; i < count; i++) {
+        const hid_host_dev_params_t *params = &pending[i].params;
+        if (params->proto == HID_PROTOCOL_MOUSE) {
+            continue;
+        }
+        if (params->sub_class != HID_SUBCLASS_BOOT_INTERFACE || params->proto != HID_PROTOCOL_KEYBOARD) {
+            ESP_LOGI(TAG, "쓰지 않는 HID 인터페이스는 건너뜀 (proto=%d)", params->proto);
+            continue;
+        }
+        if (device_has_open_mouse(params->addr)) {
+            ESP_LOGI(TAG, "마우스가 있는 장치의 키보드 통로는 건너뜀");
+            continue;
+        }
+        open_keyboard(pending[i].handle, params->addr);
+    }
 }
 
 /* HID 드라이버 태스크에서 불린다. 처리는 우리 태스크로 넘긴다. */
@@ -171,17 +343,35 @@ static void usb_lib_task(void *arg)
 
 static void device_event_task(void *arg)
 {
+    pending_iface_t pending[MAX_PENDING_IFACES];
+    int count = 0;
     device_event_t evt;
+
     while (true) {
-        if (xQueueReceive(s_event_queue, &evt, portMAX_DELAY)) {
-            handle_device_event(evt.handle, evt.event);
+        /* 모아 둔 것이 있으면 잠깐만 기다리고, 더 오지 않으면 한꺼번에 처리한다 */
+        const TickType_t wait = count > 0 ? pdMS_TO_TICKS(IFACE_BATCH_WAIT_MS) : portMAX_DELAY;
+        if (xQueueReceive(s_event_queue, &evt, wait) == pdTRUE) {
+            if (evt.event != HID_HOST_DRIVER_EVENT_CONNECTED) {
+                continue;
+            }
+            if (hid_host_device_get_params(evt.handle, &pending[count].params) != ESP_OK) {
+                continue;
+            }
+            pending[count].handle = evt.handle;
+            count++;
+            if (count < MAX_PENDING_IFACES) {
+                continue;
+            }
         }
+        process_new_interfaces(pending, count);
+        count = 0;
     }
 }
 
-esp_err_t usb_kbd_start(usb_kbd_report_cb_t cb)
+esp_err_t usb_kbd_start(usb_kbd_report_cb_t keyboard_cb, usb_mouse_event_cb_t mouse_cb)
 {
-    s_report_cb = cb;
+    s_report_cb = keyboard_cb;
+    s_mouse_cb = mouse_cb;
     s_event_queue = xQueueCreate(10, sizeof(device_event_t));
     if (!s_event_queue) {
         return ESP_ERR_NO_MEM;
@@ -210,6 +400,6 @@ esp_err_t usb_kbd_start(usb_kbd_report_cb_t cb)
     if (xTaskCreate(device_event_task, "usb_kbd_evt", 4096, NULL, 4, NULL) != pdTRUE) {
         return ESP_ERR_NO_MEM;
     }
-    ESP_LOGI(TAG, "USB 키보드를 기다리는 중");
+    ESP_LOGI(TAG, "USB 키보드와 마우스를 기다리는 중");
     return ESP_OK;
 }
