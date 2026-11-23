@@ -120,19 +120,37 @@ static void device_callback(hid_host_device_handle_t handle,
 }
 
 /*
- * 새 USB 장치가 붙을 때마다 불린다. 지금은 어떤 장치가 붙었는지 기록만 하고 모두 받아들인다.
+ * 받지 않을 USB 장치 목록 (제조사 ID, 제품 ID).
  *
- * ESP32-S3는 USB 통로(호스트 채널)가 8개뿐이고 장치마다 최소 1개를 계속 차지한다.
- * 그래서 허브 내장 랜 어댑터 같은 장치를 여기서 거절해 통로를 아끼려 했지만,
- * ESP-IDF v5.5.3에서는 허브 뒤의 장치를 거절하면 그 허브의 다음 포트가 더는 처리되지 않았다
- * (랜 어댑터 다음 포트의 키보드가 인식되지 않음). 그래서 거절하지 않는다.
+ * ESP32-S3는 USB 통로(호스트 채널)가 8개뿐이고, 붙은 장치마다 최소 1개를 계속 차지한다.
+ * 6-in-1 멀티허브는 허브 칩 2개(통로 4개)에 내장 장치 2개(통로 2개)가 더 있어서,
+ * 내장 장치를 받으면 키보드와 마우스가 함께 들어올 자리가 없다.
  */
+typedef struct {
+    uint16_t vid;
+    uint16_t pid;
+} usb_id_t;
+
+static const usb_id_t REJECTED_DEVICES[] = {
+    {0x0bda, 0x8153}, /* Realtek 랜 어댑터 (멀티허브 내장) */
+    {0x0bda, 0x8151}, /* 같은 랜 어댑터가 다른 모드로 붙을 때의 ID */
+    {0x25a4, 0x9311}, /* 멀티허브 내장 장치, 종류 미확인 (HID 아님) */
+};
+
+/* 새 USB 장치가 붙을 때마다 불린다. false를 돌려주면 그 장치는 쓰지 않고 통로도 차지하지 않는다. */
 static bool enum_filter(const usb_device_desc_t *desc, uint8_t *config_value)
 {
-    ESP_LOGI(TAG, "USB 장치 %04x:%04x 클래스=0x%02x 구성=%d개",
-             desc->idVendor, desc->idProduct, desc->bDeviceClass, desc->bNumConfigurations);
+    bool reject = false;
+    for (size_t i = 0; i < sizeof(REJECTED_DEVICES) / sizeof(REJECTED_DEVICES[0]); i++) {
+        if (desc->idVendor == REJECTED_DEVICES[i].vid && desc->idProduct == REJECTED_DEVICES[i].pid) {
+            reject = true;
+            break;
+        }
+    }
+    ESP_LOGI(TAG, "USB 장치 %04x:%04x 클래스=0x%02x -> %s",
+             desc->idVendor, desc->idProduct, desc->bDeviceClass, reject ? "무시" : "사용");
     *config_value = 1;
-    return true;
+    return !reject;
 }
 
 static void usb_lib_task(void *arg)
