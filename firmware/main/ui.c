@@ -67,7 +67,10 @@ static const dim_step_t DIM_STEPS[] = {
 #define SLOT_BORDER_WIDTH 3
 #define SLOT_ICON_Y 12
 #define SLOT_NAME_Y 82
-#define SLOT_STATE_Y 110
+#define SLOT_STATE_Y 107
+/* 상태 글자(Connected, Waiting...)를 감싸는 상자. AM/PM 상자와 같은 모양이다. */
+#define SLOT_STATE_PAD_X 10
+#define SLOT_STATE_PAD_Y 3
 
 /* ---------- 설정 화면의 배치 ---------- */
 #define SETTINGS_ROW_HEIGHT 72
@@ -94,10 +97,14 @@ static int64_t s_shown_minute = -2;
 /* 슬롯 */
 static lv_obj_t *s_slots[BLE_KBD_SLOT_COUNT];
 static lv_obj_t *s_slot_icons[BLE_KBD_SLOT_COUNT];
+static lv_obj_t *s_slot_glows[BLE_KBD_SLOT_COUNT];
 static lv_obj_t *s_slot_names[BLE_KBD_SLOT_COUNT];
+/* 이름을 굵게 보이게 하려고 1픽셀 옆에 한 번 더 그리는 글자. 내용과 색은 s_slot_names와 같게 둔다. */
+static lv_obj_t *s_slot_names_bold[BLE_KBD_SLOT_COUNT];
 static lv_obj_t *s_slot_states[BLE_KBD_SLOT_COUNT];
 /* 마지막으로 그린 상태. 달라졌을 때만 다시 그린다. */
 static int s_shown_slot = -1;
+static bool s_shown_lit;
 static int s_shown_connected = -1;
 static int s_shown_types[BLE_KBD_SLOT_COUNT] = {-1, -1, -1};
 
@@ -286,30 +293,58 @@ static int shown_type(int slot)
     return slot_config_is_paired(slot) ? (int)slot_config_type(slot) : SHOWN_EMPTY;
 }
 
+/* 맥과 iOS 아이콘 뒤의 빛을 켜거나 끈다. 빛 그림이 없는 종류는 항상 끈다. */
+static void show_glow(int slot, int shown, bool lit)
+{
+    const lv_image_dsc_t *glow = lit && shown != SHOWN_EMPTY ? ui_icon_glow((device_type_t)shown) : NULL;
+    if (glow == NULL) {
+        lv_obj_set_hidden(s_slot_glows[slot], true);
+        return;
+    }
+    lv_image_set_src(s_slot_glows[slot], glow);
+    lv_obj_set_style_image_recolor(s_slot_glows[slot], lv_color_hex(ui_icon_device_color((device_type_t)shown)), 0);
+    /* 아이콘 상자의 가운데에 맞춘다. 빛 그림은 아이콘보다 사방으로 UI_ICON_GLOW_PAD만큼 크다. */
+    lv_obj_align_to(s_slot_glows[slot], s_slot_icons[slot], LV_ALIGN_CENTER, 0, 0);
+    lv_obj_set_hidden(s_slot_glows[slot], false);
+}
+
 /*
- * 슬롯을 다시 그린다.
- * 선택된 슬롯은 아이콘이 밝고 윤곽선이 있다. 연결되면 윤곽선이 계속 켜져 있고,
- * 연결을 기다리는 동안에는 on_refresh()가 윤곽선을 깜빡인다.
+ * 슬롯을 다시 그린다 (이슈 18번).
+ *
+ * 선택된 슬롯은 아이콘이 기기의 색이다: Win 파랑, Android 초록, Mac과 iOS는 빛나는 흰색.
+ * 연결되면 계속 켜져 있고, 연결을 기다리는 동안에는 on_refresh()가 lit을 번갈아 넘겨 점멸한다.
+ * 선택된 슬롯의 글자는 슬롯의 색이고 점멸하지 않는다. 어느 슬롯이 선택됐는지 계속 보인다.
+ * 선택되지 않은 슬롯은 아이콘도 글자도 무채색이다.
  */
-static void show_slots(int slot, bool connected)
+static void show_slot(int i, bool active, bool connected, bool lit)
+{
+    const bool icon_lit = active && lit;
+    const int shown = shown_type(i);
+
+    /* 슬롯 번호는 적지 않는다. 왼쪽부터 1, 2, 3으로 위치가 번호다. */
+    const char *name = "Empty";
+    if (shown == SHOWN_EMPTY) {
+        ui_icon_draw_empty(s_slot_icons[i], icon_lit ? UI_COLOR_TEXT : UI_COLOR_TEXT_DIM);
+    } else {
+        const uint32_t color = icon_lit ? ui_icon_device_color((device_type_t)shown) : UI_COLOR_TEXT_DIM;
+        ui_icon_draw(s_slot_icons[i], (device_type_t)shown, color);
+        name = device_type_name((device_type_t)shown);
+    }
+    show_glow(i, shown, icon_lit);
+    const lv_color_t name_color = lv_color_hex(active ? UI_SLOT_COLORS[i] : UI_COLOR_TEXT_DIM);
+    lv_label_set_text(s_slot_names[i], name);
+    lv_label_set_text(s_slot_names_bold[i], name);
+    lv_obj_set_style_text_color(s_slot_names[i], name_color, 0);
+    lv_obj_set_style_text_color(s_slot_names_bold[i], name_color, 0);
+    lv_label_set_text(s_slot_states[i], connected ? "Connected" : "Waiting...");
+    lv_obj_set_hidden(s_slot_states[i], !active);
+    s_shown_types[i] = shown;
+}
+
+static void show_slots(int slot, bool connected, bool lit)
 {
     for (int i = 0; i < BLE_KBD_SLOT_COUNT; i++) {
-        const bool active = i == slot;
-        const int shown = shown_type(i);
-        const uint32_t icon_color = active ? UI_COLOR_TEXT : UI_COLOR_TEXT_DIM;
-
-        if (shown == SHOWN_EMPTY) {
-            ui_icon_draw_empty(s_slot_icons[i], icon_color);
-            lv_label_set_text(s_slot_names[i], "Empty");
-        } else {
-            ui_icon_draw(s_slot_icons[i], (device_type_t)shown, icon_color);
-            /* 슬롯 번호는 적지 않는다. 왼쪽부터 1, 2, 3으로 위치가 번호다. */
-            lv_label_set_text(s_slot_names[i], device_type_name((device_type_t)shown));
-        }
-        lv_obj_set_style_text_color(s_slot_names[i], lv_color_hex(active ? UI_COLOR_TEXT : UI_COLOR_TEXT_DIM), 0);
-        lv_label_set_text(s_slot_states[i], !active ? "" : (connected ? "Connected" : "Waiting..."));
-        lv_obj_set_style_border_opa(s_slots[i], active ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
-        s_shown_types[i] = shown;
+        show_slot(i, i == slot, connected, lit);
     }
 }
 
@@ -333,10 +368,15 @@ static void create_slot(lv_obj_t *screen, int slot, int x, int width)
     lv_obj_set_style_radius(tile, UI_RADIUS, 0);
     lv_obj_set_style_bg_color(tile, lv_color_hex(UI_COLOR_PANEL), 0);
     lv_obj_set_style_bg_opa(tile, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_color(tile, lv_color_hex(UI_SLOT_COLORS[slot]), 0);
+    /* 테두리는 그리지 않는다. 안쪽 여백으로만 남겨 배치를 그대로 둔다. */
     lv_obj_set_style_border_width(tile, SLOT_BORDER_WIDTH, 0);
     lv_obj_set_style_border_opa(tile, LV_OPA_TRANSP, 0);
     lv_obj_add_event_cb(tile, on_slot_clicked, LV_EVENT_CLICKED, (void *)(intptr_t)slot);
+
+    /* 빛은 아이콘보다 먼저 만들어 아이콘 뒤에 깔리게 한다 */
+    lv_obj_t *glow = lv_image_create(tile);
+    lv_obj_set_style_image_recolor_opa(glow, LV_OPA_COVER, 0);
+    lv_obj_set_hidden(glow, true);
 
     lv_obj_t *icon = lv_obj_create(tile);
     lv_obj_remove_style_all(icon);
@@ -345,20 +385,37 @@ static void create_slot(lv_obj_t *screen, int slot, int x, int width)
     lv_obj_set_size(icon, UI_ICON_WIDTH, UI_ICON_HEIGHT);
     lv_obj_set_pos(icon, (width - UI_ICON_WIDTH) / 2 - SLOT_BORDER_WIDTH, SLOT_ICON_Y);
 
+    /*
+     * LVGL에 들어 있는 글꼴에는 굵은 것이 없다. 같은 글자를 1픽셀 옆에 한 번 더 그려 굵게 보이게 한다.
+     * 가운데가 어긋나 보이지 않게 하나는 그대로, 하나는 오른쪽으로 1픽셀 옮긴다.
+     */
     lv_obj_t *name = lv_label_create(tile);
     lv_label_set_text(name, "");
     lv_obj_set_style_text_font(name, &lv_font_montserrat_20, 0);
     lv_obj_align(name, LV_ALIGN_TOP_MID, 0, SLOT_NAME_Y);
+    lv_obj_t *name_bold = lv_label_create(tile);
+    lv_label_set_text(name_bold, "");
+    lv_obj_set_style_text_font(name_bold, &lv_font_montserrat_20, 0);
+    lv_obj_align(name_bold, LV_ALIGN_TOP_MID, 1, SLOT_NAME_Y);
 
     lv_obj_t *state = lv_label_create(tile);
     lv_label_set_text(state, "");
     lv_obj_set_style_text_font(state, &lv_font_montserrat_14, 0);
-    lv_obj_set_style_text_color(state, lv_color_hex(UI_SLOT_COLORS[slot]), 0);
+    /* 상자는 슬롯의 색, 글자는 어두운 회색 */
+    lv_obj_set_style_text_color(state, lv_color_hex(UI_COLOR_CONTROL), 0);
+    lv_obj_set_style_radius(state, AMPM_BOX_RADIUS, 0);
+    lv_obj_set_style_bg_color(state, lv_color_hex(UI_SLOT_COLORS[slot]), 0);
+    lv_obj_set_style_bg_opa(state, LV_OPA_COVER, 0);
+    lv_obj_set_style_pad_hor(state, SLOT_STATE_PAD_X, 0);
+    lv_obj_set_style_pad_ver(state, SLOT_STATE_PAD_Y, 0);
     lv_obj_align(state, LV_ALIGN_TOP_MID, 0, SLOT_STATE_Y);
+    lv_obj_set_hidden(state, true);
 
     s_slots[slot] = tile;
     s_slot_icons[slot] = icon;
+    s_slot_glows[slot] = glow;
     s_slot_names[slot] = name;
+    s_slot_names_bold[slot] = name_bold;
     s_slot_states[slot] = state;
 }
 
@@ -380,6 +437,12 @@ static void on_refresh(lv_timer_t *timer)
     const int slot = ble_kbd_slot();
     const bool connected = ble_kbd_connected();
     const bool state_changed = slot != s_shown_slot || (int)connected != s_shown_connected;
+    /*
+     * 연결을 기다리는 동안에는 선택된 슬롯의 아이콘을 점멸한다 (보드 LED와 같은 동작).
+     * 슬롯이나 연결 상태가 바뀌면 켜진 쪽부터 다시 센다.
+     */
+    tick = state_changed ? 0 : tick + 1;
+    const bool lit = connected || (tick / BLINK_PERIOD_TICKS) % 2 == 0;
 
     /* 연결이 맺어졌으면 이 슬롯에 기기가 등록된 것이다 */
     if (connected) {
@@ -387,8 +450,12 @@ static void on_refresh(lv_timer_t *timer)
     }
 
     if (state_changed || types_changed()) {
-        show_slots(slot, connected);
+        show_slots(slot, connected, lit);
+    } else if (lit != s_shown_lit) {
+        /* 점멸은 선택된 슬롯만 바뀐다 */
+        show_slot(slot, true, connected, lit);
     }
+    s_shown_lit = lit;
     if (state_changed) {
         /* 슬롯이나 연결 상태가 바뀌면 화면을 다시 밝혀 보여 준다 (BOOT 버튼으로 바꾼 경우 포함) */
         display_note_activity();
@@ -398,11 +465,6 @@ static void on_refresh(lv_timer_t *timer)
     show_clock();
 
     display_set_brightness(brightness_for_idle(display_idle_seconds()));
-
-    /* 연결을 기다리는 동안에는 선택된 슬롯의 윤곽선을 깜빡인다 (보드 LED와 같은 동작) */
-    tick++;
-    const bool hidden = !connected && (tick / BLINK_PERIOD_TICKS) % 2 == 1;
-    lv_obj_set_style_border_opa(s_slots[slot], hidden ? LV_OPA_TRANSP : LV_OPA_COVER, 0);
 }
 
 /* ---------- 설정 화면: 슬롯별 기기 종류 ---------- */

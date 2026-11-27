@@ -9,6 +9,7 @@ SVG를 그림으로 바꾸는 데 macOS에 들어 있는 qlmanage와 sips를 쓴
 
 아이콘은 Font Awesome Free 6.7.2 (https://fontawesome.com), CC BY 4.0 라이선스다.
 """
+import math
 import pathlib
 import struct
 import subprocess
@@ -34,6 +35,14 @@ IOS_FRAME = "tablet-screen-button"
 IOS_LOGO = "apple"
 # 로고가 태블릿 화면(빈 자리)에서 차지하는 비율
 IOS_LOGO_FILL = 0.72
+
+# 빛 번짐을 같이 만드는 아이콘 (맥, iOS). 아이콘 모양을 흐리게 번지게 한 그림이고, 아이콘 뒤에 깐다.
+GLOW_ICONS = ["apple", "ios"]
+# 아이콘 바깥으로 번지는 폭 (ui_widgets.h의 UI_ICON_GLOW_PAD와 같아야 한다)
+GLOW_PAD = 10
+GLOW_SIGMA = 3.5
+# 번진 빛의 세기. 아이콘 가장자리 바로 바깥이 이 값의 절반쯤이 된다.
+GLOW_GAIN = 0.85
 
 
 def render_coverage(svg, workdir):
@@ -136,6 +145,32 @@ def compose_ios(frame_art, logo_art):
     return pixels
 
 
+def glow(pixels):
+    """아이콘을 사방으로 GLOW_PAD만큼 넓힌 뒤 가우시안으로 흐리게 한다."""
+    radius = math.ceil(GLOW_SIGMA * 3)
+    kernel = [math.exp(-(i * i) / (2 * GLOW_SIGMA * GLOW_SIGMA)) for i in range(-radius, radius + 1)]
+    total = sum(kernel)
+    kernel = [k / total for k in kernel]
+
+    width, height = len(pixels[0]) + 2 * GLOW_PAD, len(pixels) + 2 * GLOW_PAD
+    padded = [[0.0] * width for _ in range(height)]
+    for y, row in enumerate(pixels):
+        for x, value in enumerate(row):
+            padded[y + GLOW_PAD][x + GLOW_PAD] = float(value)
+
+    def blur_rows(rows):
+        out = []
+        for row in rows:
+            n = len(row)
+            out.append([sum(k * row[x + i - radius] for i, k in enumerate(kernel) if 0 <= x + i - radius < n)
+                        for x in range(n)])
+        return out
+
+    blurred = blur_rows(padded)
+    blurred = [list(col) for col in zip(*blur_rows([list(col) for col in zip(*blurred)]))]
+    return [[min(255, round(v * GLOW_GAIN)) for v in row] for row in blurred]
+
+
 def main():
     parts = [
         "/*\n"
@@ -145,6 +180,7 @@ def main():
         " * 라이선스: https://fontawesome.com/license/free (Icons: CC BY 4.0)\n"
         " * Copyright 2024 Fonticons, Inc. 크기를 줄여 투명도 비트맵으로 바꿨다.\n"
         " * iOS 아이콘은 태블릿 아이콘의 화면 자리에 애플 로고를 넣어 만든 것이다 (원본을 고친 것).\n"
+        " * 이름이 _glow로 끝나는 것은 아이콘을 흐리게 번지게 한 빛 그림이다 (원본을 고친 것).\n"
         " * Windows, Apple, Android 로고는 각 회사의 상표다.\n"
         " */\n"
         '#include "ui_widgets.h"\n'
@@ -155,6 +191,8 @@ def main():
 
         bitmaps = [(name, fit(load(stem), BOX_WIDTH, BOX_HEIGHT)) for name, stem in ICONS]
         bitmaps.append(("ios", compose_ios(load(IOS_FRAME), load(IOS_LOGO))))
+        by_name = dict(bitmaps)
+        bitmaps += [(f"{name}_glow", glow(by_name[name])) for name in GLOW_ICONS]
 
         for name, pixels in bitmaps:
             width, height = len(pixels[0]), len(pixels)
