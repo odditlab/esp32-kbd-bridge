@@ -23,6 +23,20 @@ RGB LED: 슬롯 1 파랑, 슬롯 2 초록, 슬롯 3 보라. 연결되면 계속 
 
 슬롯마다 블루투스 주소가 다르다. 슬롯 1은 보드의 원래 주소, 슬롯 2와 3은 거기서 만든 고정 임의 주소를 쓴다. 그래서 상대 기기는 슬롯마다 다른 키보드로 인식한다. 현재 슬롯은 NVS에 저장된다.
 
+## 연결이 끊겼을 때 다른 슬롯으로 넘어가기
+
+연결돼 있다가 끊긴 채로 5분이 지나면, 쓰고 있는 다른 슬롯을 번호순으로 30초씩 시도한다 ([이슈 3번](https://github.com/odditlab/esp32-kbd-bridge/issues/3)).
+
+- 어느 슬롯에서든 연결되면 거기 머문다. 모두 실패하면 원래 슬롯으로 돌아가 계속 기다리고, 다시 연결됐다가 끊기기 전에는 또 돌지 않는다.
+- 그 슬롯에서 연결된 적이 없으면 동작하지 않는다 (전원을 켠 직후, 방금 바꾼 슬롯).
+- 사용자가 슬롯을 고르면 진행 중이던 것을 그만둔다.
+- "쓰고 있는 슬롯"은 화면의 `Empty`가 아닌 슬롯이다 (`slot_config_is_paired`).
+- 넘어간 슬롯은 연결된 뒤에야 NVS에 저장한다. 시도만 하고 지나간 슬롯을 저장하면, 그 사이 전원이 나갔을 때 아무도 없는 슬롯에서 시작한다.
+- 전환이 실패하면 같은 슬롯으로 3번까지 다시 시도하고, 그래도 안 되면 그 슬롯을 건너뛴다.
+- 기한이 됐을 때 연결이 맺어져 암호화를 기다리는 중이면 10초 더 기다린다.
+- 슬롯마다의 30초는 전환이 끝난 때부터 센다.
+- 규칙은 `slot_fallback.c`에 있고, `main.c`의 버튼 태스크가 20ms마다 불러 전환한다. 시간은 `main.c`의 `FALLBACK_LOST_WAIT_MS`, `FALLBACK_TRY_WAIT_MS`다.
+
 ## 페어링
 
 - 번호 입력이 없는 방식(Just Works)이다.
@@ -68,6 +82,7 @@ RGB LED: 슬롯 1 파랑, 슬롯 2 초록, 슬롯 3 보라. 연결되면 계속 
 | `main/mouse_relay.c` | 마우스 이동량을 모아 10ms마다 블루투스로 보낸다 |
 | `main/ble_kbd.c` | 블루투스 HID 키보드 겸 마우스 (NimBLE). 이름은 `KBD Bridge`, 번호 없는 페어링, 슬롯 전환 |
 | `main/keymap.c` | 기기 종류에 맞게 키보드 리포트를 바꾼다. ESP-IDF에 의존하지 않는 순수 C다 |
+| `main/slot_fallback.c` | 연결이 끊긴 채 오래 있으면 넘어갈 슬롯을 정하는 규칙. ESP-IDF에 의존하지 않는 순수 C다 |
 | `main/slot_config.c` | 슬롯별 기기 종류와 "쓰고 있는 슬롯인지"를 NVS에 저장하고 읽는다 |
 | `main/datetime.c` | 날짜 계산 (윤년, 요일, 12시간제). ESP-IDF에 의존하지 않는 순수 C다 |
 | `main/wallclock.c` | 현재 시각. 맞춘 시각에 부팅 뒤 흐른 시간을 더해 센다 |
@@ -211,13 +226,14 @@ ESP32-S3는 USB 통로(호스트 채널)가 8개뿐이다. 허브는 칩 하나�
 
 ## 시험
 
-마우스 리포트 해석과 키 변환은 PC에서 단위 시험을 돌릴 수 있다.
+ESP-IDF에 의존하지 않는 모듈은 PC에서 단위 시험을 돌릴 수 있다.
 
 ```bash
 cc -Wall -Wextra -fsanitize=address,undefined -I main test/test_hid_mouse_parser.c main/hid_mouse_parser.c -o /tmp/t && /tmp/t
 cc -Wall -Wextra -fsanitize=address,undefined -I main test/test_keymap.c main/keymap.c -o /tmp/t && /tmp/t
 cc -Wall -Wextra -fsanitize=address,undefined -I main test/test_datetime.c main/datetime.c -o /tmp/t && /tmp/t
 cc -Wall -Wextra -fsanitize=address,undefined -I main test/test_keystroke.c main/keystroke.c -o /tmp/t && /tmp/t
+cc -Wall -Wextra -fsanitize=address,undefined -I main test/test_slot_fallback.c main/slot_fallback.c -o /tmp/t && /tmp/t
 ```
 
 ## 빌드와 올리기
@@ -238,6 +254,8 @@ idf.py -p /dev/cu.usbmodemXXXX flash monitor
 - `Mac`, `iOS` 슬롯에서 왼쪽 Ctrl을 누른 채 `한/영`을 누르고 Ctrl을 먼저 떼면 공백이 한 번 입력된다.
 - `iOS` 슬롯의 키 변환은 실제 아이폰과 아이패드에서 시험하지 않았다. `Mac` 슬롯은 맥에서 확인했다.
 - 한 번에 한 기기만 연결한다 (슬롯 전환 방식).
+- 연결이 끊긴 뒤 다른 슬롯으로 넘어가면, 원래 기기가 돌아와도 스스로 되돌아가지 않는다. 그 슬롯을 직접 눌러야 한다.
+- 연결이 끊긴 이유(거리 이탈, 전원 꺼짐, 블루투스 끔)를 구분하지 않는다. PC를 끄고 5분이 지나도 다른 슬롯으로 넘어간다.
 - 같은 기기를 두 슬롯에 등록하면 페어링 정보가 덮어써져 한쪽이 연결되지 않는다.
 - 모든 슬롯이 같은 이름(`KBD Bridge`)으로 보인다.
 - 동시에 6키까지 인식한다 (부트 프로토콜).

@@ -6,6 +6,7 @@
  *
  * BOOT 버튼: 짧게 누르면 다음 슬롯으로 전환, 길게 누르면 모든 페어링 삭제.
  * 터치 화면: 슬롯 버튼을 누르면 그 슬롯으로 전환.
+ * 연결이 끊긴 채 5분이 지나면 쓰고 있는 다른 슬롯으로 넘어간다 (slot_fallback).
  */
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -13,6 +14,7 @@
 #include "driver/gpio.h"
 #include "esp_err.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 
@@ -21,6 +23,7 @@
 #include "keymap.h"
 #include "mouse_relay.h"
 #include "slot_config.h"
+#include "slot_fallback.h"
 #include "status_led.h"
 #include "ui.h"
 #include "usb_kbd.h"
@@ -35,6 +38,13 @@ _Static_assert(USB_KBD_REPORT_LEN == KEYMAP_REPORT_LEN, "USB 리포트와 키 �
 #define BUTTON_POLL_MS 20
 #define BUTTON_DEBOUNCE_MS 40
 #define BUTTON_LONG_PRESS_MS 3000
+
+/*
+ * 연결이 끊긴 뒤 다른 슬롯으로 넘어가기까지 기다리는 시간과, 넘어간 슬롯마다 연결을 기다리는 시간.
+ * 등록된 기기는 광고를 보면 2초 안에 다시 연결하므로, 30초면 그 기기가 근처에 없다고 볼 수 있다.
+ */
+#define FALLBACK_LOST_WAIT_MS (5 * 60 * 1000)
+#define FALLBACK_TRY_WAIT_MS (30 * 1000)
 
 /* 전송이 실패했을 때 다시 시도하는 횟수와 간격 */
 #define SEND_RETRIES 3
@@ -104,17 +114,30 @@ static void save_slot(int slot)
     }
 }
 
-static void switch_to_slot(int slot)
+/* NVS에 저장돼 있는 슬롯. 버튼 태스크만 쓴다. */
+static int s_saved_slot;
+
+static void save_slot_if_changed(int slot)
+{
+    if (slot != s_saved_slot) {
+        save_slot(slot);
+        s_saved_slot = slot;
+    }
+}
+
+/* 사용자가 고른 슬롯으로 전환하고 저장한다. 슬롯이 실제로 바뀌었으면 true. */
+static bool switch_to_slot(int slot)
 {
     if (slot < 0 || slot >= BLE_KBD_SLOT_COUNT || slot == ble_kbd_slot()) {
-        return;
+        return false;
     }
     esp_err_t err = ble_kbd_switch_slot(slot);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "슬롯 전환 실패: %s", esp_err_to_name(err));
-        return;
+        return false;
     }
-    save_slot(slot);
+    save_slot_if_changed(slot);
+    return true;
 }
 
 /* 화면(LVGL 태스크)에서 불린다. 전환은 시간이 걸리므로 요청만 남기고 바로 돌아간다. */
@@ -123,10 +146,52 @@ static void on_ui_slot_request(int slot)
     xQueueOverwrite(s_slot_requests, &slot);
 }
 
+/* 쓰고 있는 슬롯을 비트로 모은다 (비트 n이 슬롯 n) */
+static uint32_t paired_slots_mask(void)
+{
+    uint32_t mask = 0;
+    for (int slot = 0; slot < BLE_KBD_SLOT_COUNT; slot++) {
+        if (slot_config_is_paired(slot)) {
+            mask |= 1u << slot;
+        }
+    }
+    return mask;
+}
+
+/*
+ * 연결이 끊긴 채 오래 있었으면 다른 슬롯으로 넘어간다. 버튼 태스크가 주기적으로 부른다.
+ *
+ * 넘어간 슬롯은 연결된 뒤에야 저장한다. 시도만 하고 지나간 슬롯을 저장하면, 그 사이 전원이
+ * 나갔을 때 아무도 없는 슬롯에서 시작해 거기 머물게 된다.
+ */
+static void run_slot_fallback(slot_fallback_t *fallback)
+{
+    const uint64_t now_ms = (uint64_t)esp_timer_get_time() / 1000;
+    const int slot = ble_kbd_slot();
+    const bool connected = ble_kbd_connected();
+    if (connected) {
+        save_slot_if_changed(slot);
+    }
+
+    const int next =
+        slot_fallback_step(fallback, now_ms, slot, ble_kbd_link_up(), connected, paired_slots_mask());
+    if (next == SLOT_FALLBACK_STAY) {
+        return;
+    }
+    ESP_LOGI(TAG, "슬롯 %d에 연결이 없어 슬롯 %d로 넘어감", slot + 1, next + 1);
+    const esp_err_t err = ble_kbd_switch_slot(next);
+    if (err != ESP_OK) {
+        /* 다음에 부를 때 규칙이 다시 요청하거나 이 슬롯을 건너뛴다 */
+        ESP_LOGW(TAG, "슬롯 전환 실패: %s", esp_err_to_name(err));
+    }
+}
+
 static void button_task(void *arg)
 {
     int held_ms = 0;
     bool long_press_done = false;
+    slot_fallback_t fallback;
+    slot_fallback_init(&fallback, BLE_KBD_SLOT_COUNT, FALLBACK_LOST_WAIT_MS, FALLBACK_TRY_WAIT_MS);
 
     while (true) {
         const bool pressed = gpio_get_level(BUTTON_GPIO) == 0;
@@ -138,10 +203,12 @@ static void button_task(void *arg)
                 if (ble_kbd_forget_all() == ESP_OK) {
                     slot_config_clear_paired();
                 }
+                /* 지우다 실패했어도 연결은 이미 끊었다. 그것을 "끊김"으로 세지 않는다. */
+                slot_fallback_reset(&fallback);
             }
         } else {
             if (held_ms >= BUTTON_DEBOUNCE_MS && !long_press_done) {
-                switch_to_slot((ble_kbd_slot() + 1) % BLE_KBD_SLOT_COUNT);
+                slot_fallback_user_selected(&fallback, switch_to_slot((ble_kbd_slot() + 1) % BLE_KBD_SLOT_COUNT));
             }
             held_ms = 0;
             long_press_done = false;
@@ -149,8 +216,10 @@ static void button_task(void *arg)
 
         int requested_slot;
         if (xQueueReceive(s_slot_requests, &requested_slot, 0) == pdTRUE) {
-            switch_to_slot(requested_slot);
+            /* 사용자가 슬롯을 골랐다. 넘어가던 중이었으면 그만두고 고른 슬롯에 머문다. */
+            slot_fallback_user_selected(&fallback, switch_to_slot(requested_slot));
         }
+        run_slot_fallback(&fallback);
         vTaskDelay(pdMS_TO_TICKS(BUTTON_POLL_MS));
     }
 }
@@ -166,6 +235,7 @@ static esp_err_t button_start(void)
     if (err != ESP_OK) {
         return err;
     }
+    s_saved_slot = ble_kbd_slot();
     s_slot_requests = xQueueCreate(1, sizeof(int));
     if (s_slot_requests == NULL) {
         return ESP_ERR_NO_MEM;

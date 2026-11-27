@@ -26,6 +26,9 @@ esp_err_t ble_kbd_start(const char *device_name, int slot);
 /** 암호화 연결까지 끝나 입력을 보낼 수 있는 상태인지. */
 bool ble_kbd_connected(void);
 
+/** 상대 기기와 연결이 맺어져 있는지. 암호화가 끝나기 전에도 true다. */
+bool ble_kbd_link_up(void);
+
 /** 현재 슬롯 (0부터). */
 int ble_kbd_slot(void);
 

@@ -531,6 +531,11 @@ bool ble_kbd_connected(void)
     return s_connected;
 }
 
+bool ble_kbd_link_up(void)
+{
+    return s_conn_handle != BLE_HS_CONN_HANDLE_NONE;
+}
+
 int ble_kbd_slot(void)
 {
     return s_slot;
