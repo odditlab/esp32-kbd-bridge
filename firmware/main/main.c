@@ -185,6 +185,8 @@ void app_main(void)
 
     slot_config_load();
     const int slot = load_slot();
+    /* 상대 기기의 Caps Lock, Scroll Lock 상태를 키보드의 표시등으로 넘긴다 */
+    ble_kbd_set_leds_callback(usb_kbd_set_leds);
     ESP_ERROR_CHECK(ble_kbd_start(DEVICE_NAME, slot));
     ESP_ERROR_CHECK(mouse_relay_start());
     ESP_ERROR_CHECK(usb_kbd_start(on_usb_report, mouse_relay_push));

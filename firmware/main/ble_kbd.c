@@ -12,6 +12,7 @@
 #include "esp_timer.h"
 #include "esp_hidd.h"
 #include "esp_hid_gap.h"
+#include "host/ble_att.h"
 #include "host/ble_hs.h"
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
@@ -227,9 +228,109 @@ static int gap_listener_cb(struct ble_gap_event *event, void *arg)
     return 0;
 }
 
+static ble_kbd_leds_cb_t s_leds_cb;
+
+void ble_kbd_set_leds_callback(ble_kbd_leds_cb_t callback)
+{
+    s_leds_cb = callback;
+}
+
+static void notify_leds(uint8_t leds)
+{
+    if (s_leds_cb) {
+        s_leds_cb(leds);
+    }
+}
+
+/*
+ * 표시등 상태 읽기.
+ *
+ * 상대 기기는 표시등 상태를 키보드 출력 리포트 특성에 써넣는다. NimBLE용 esp_hid는 이 쓰기를
+ * ESP_HIDD_OUTPUT_EVENT로 알려 주지 않고(Bluedroid용만 알려 준다), NimBLE의 HID 서비스가 값을
+ * 저장만 한다. 그래서 그 특성의 값을 주기적으로 직접 읽어 바뀌었는지 본다.
+ */
+#define LEDS_POLL_PERIOD_US (100 * 1000)
+#define HID_REPORT_CHR_UUID16 0x2A4D
+#define LEDS_HANDLE_UNKNOWN 0
+
+/* 출력 리포트 특성의 값 핸들. 한 번 찾으면 바뀌지 않는다. */
+static uint16_t s_leds_handle = LEDS_HANDLE_UNKNOWN;
+/* 마지막으로 키보드에 알린 표시등 상태 */
+static uint8_t s_leds_last;
+
+/* 출력 리포트 특성의 값을 읽는다. 1바이트를 읽었으면 true. */
+static bool read_leds(uint8_t *leds)
+{
+    struct os_mbuf *om = NULL;
+    if (ble_att_svr_read_local(s_leds_handle, &om) != 0) {
+        return false;
+    }
+    uint16_t length = 0;
+    const int rc = ble_hs_mbuf_to_flat(om, leds, sizeof(*leds), &length);
+    os_mbuf_free_chain(om);
+    return rc == 0 && length == sizeof(*leds);
+}
+
+/*
+ * GATT 서버가 특성을 등록할 때마다 불린다. 키보드 출력 리포트 특성의 핸들을 여기서 얻는다.
+ * 리포트 특성(0x2A4D) 가운데 알림이 없고 쓰기가 되는 것이 출력 리포트다. 리포트 맵에 출력 리포트는
+ * 표시등 하나뿐이다. 다른 특성을 읽어 가며 찾으면 안 된다: 쓰기 전용 특성은 읽으면 assert로 멈춘다.
+ * esp_hid가 걸어 둔 콜백을 먼저 부른다.
+ */
+static ble_gatt_register_fn *s_hid_register_cb;
+
+static void on_gatt_register(struct ble_gatt_register_ctxt *ctxt, void *arg)
+{
+    if (s_hid_register_cb) {
+        s_hid_register_cb(ctxt, arg);
+    }
+    if (ctxt->op != BLE_GATT_REGISTER_OP_CHR) {
+        return;
+    }
+    const struct ble_gatt_chr_def *chr = ctxt->chr.chr_def;
+    const bool is_report = ble_uuid_cmp(chr->uuid, BLE_UUID16_DECLARE(HID_REPORT_CHR_UUID16)) == 0;
+    const bool is_output = (chr->flags & BLE_GATT_CHR_F_WRITE) && !(chr->flags & BLE_GATT_CHR_F_NOTIFY);
+    if (is_report && is_output && s_leds_handle == LEDS_HANDLE_UNKNOWN) {
+        s_leds_handle = ctxt->chr.val_handle;
+    }
+}
+
+/* 연결이 끊겼을 때: 저장된 값을 지워 다음 기기가 예전 기기의 상태를 물려받지 않게 한다 */
+static void clear_leds(void)
+{
+    if (s_leds_handle != LEDS_HANDLE_UNKNOWN) {
+        const uint8_t off = 0;
+        struct os_mbuf *om = ble_hs_mbuf_from_flat(&off, sizeof(off));
+        if (om != NULL) {
+            ble_att_svr_write_local(s_leds_handle, om); /* om은 함수가 해제한다 */
+        }
+    }
+    s_leds_last = 0;
+    notify_leds(0);
+}
+
+/* 주기적으로 불린다 (esp_timer 태스크) */
+static void on_leds_poll(void *arg)
+{
+    if (!s_connected) {
+        return;
+    }
+    if (s_leds_handle == LEDS_HANDLE_UNKNOWN) {
+        return;
+    }
+    uint8_t leds;
+    if (!read_leds(&leds)) {
+        return;
+    }
+    if (leds != s_leds_last) {
+        s_leds_last = leds;
+        ESP_LOGI(TAG, "표시등 상태: 0x%02x", leds);
+        notify_leds(leds);
+    }
+}
+
 static void hidd_event_callback(void *handler_args, esp_event_base_t base, int32_t id, void *event_data)
 {
-    esp_hidd_event_data_t *param = (esp_hidd_event_data_t *)event_data;
 
     switch ((esp_hidd_event_t)id) {
     case ESP_HIDD_START_EVENT:
@@ -243,13 +344,12 @@ static void hidd_event_callback(void *handler_args, esp_event_base_t base, int32
     case ESP_HIDD_DISCONNECT_EVENT:
         /* s_connected는 gap_listener_cb가 이미 내렸다. 여기서 내리면 새 연결의 상태를 지울 수 있다. */
         ESP_LOGI(TAG, "상대 기기 연결 끊김");
+        /* 표시등은 연결된 기기의 상태다. 끊기면 끈다. 다시 연결되면 그 기기가 상태를 알려 준다. */
+        clear_leds();
         ensure_advertising();
         break;
     case ESP_HIDD_OUTPUT_EVENT:
-        /* 상대 기기가 보내는 LED 상태 (Caps Lock 등). 아직 키보드로 전달하지 않는다. */
-        if (param->output.length > 0) {
-            ESP_LOGI(TAG, "LED 상태: 0x%02x", param->output.data[0]);
-        }
+        /* NimBLE용 esp_hid는 이 이벤트를 보내지 않는다. 표시등 상태는 on_leds_poll()이 읽는다. */
         break;
     default:
         break;
@@ -337,6 +437,9 @@ esp_err_t ble_kbd_start(const char *device_name, int slot)
 
     ble_store_config_init();
     ble_hs_cfg.store_status_cb = ble_store_util_status_rr;
+    /* esp_hid의 등록 콜백 앞에 우리 것을 끼운다. 특성 등록은 호스트가 시작될 때 일어난다. */
+    s_hid_register_cb = ble_hs_cfg.gatts_register_cb;
+    ble_hs_cfg.gatts_register_cb = on_gatt_register;
     err = esp_nimble_enable(nimble_host_task);
     if (err != ESP_OK) {
         return err;
@@ -351,7 +454,21 @@ esp_err_t ble_kbd_start(const char *device_name, int slot)
     if (err != ESP_OK) {
         return err;
     }
-    return esp_timer_start_periodic(timer, ADV_CHECK_PERIOD_US);
+    err = esp_timer_start_periodic(timer, ADV_CHECK_PERIOD_US);
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    const esp_timer_create_args_t leds_timer_args = {
+        .callback = on_leds_poll,
+        .name = "leds_poll",
+    };
+    esp_timer_handle_t leds_timer;
+    err = esp_timer_create(&leds_timer_args, &leds_timer);
+    if (err != ESP_OK) {
+        return err;
+    }
+    return esp_timer_start_periodic(leds_timer, LEDS_POLL_PERIOD_US);
 }
 
 bool ble_kbd_connected(void)

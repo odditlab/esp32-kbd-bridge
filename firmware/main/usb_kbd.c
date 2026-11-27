@@ -4,11 +4,13 @@
  */
 #include "usb_kbd.h"
 
+#include <stdatomic.h>
 #include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "usb/usb_host.h"
 #include "usb/hid_host.h"
 #include "usb/hid_usage_keyboard.h"
@@ -26,6 +28,7 @@
 static const char *TAG = "usb_kbd";
 
 typedef struct {
+    bool leds_changed; /* true면 표시등 상태를 키보드에 다시 보내라는 요청이다. 나머지 필드는 쓰지 않는다. */
     hid_host_device_handle_t handle;
     hid_host_driver_event_t event;
 } device_event_t;
@@ -47,6 +50,17 @@ typedef struct {
 
 static usb_kbd_report_cb_t s_report_cb;
 static usb_mouse_event_cb_t s_mouse_cb;
+/* 키보드에 켜 둘 표시등. 블루투스 태스크가 쓰고 장치 이벤트 태스크가 읽는다. */
+static volatile uint8_t s_leds;
+/* 표시등 요청이 큐에 들어 있는지. 요청이 쌓여 장치 연결 이벤트를 밀어내지 않게 한다. */
+static atomic_bool s_leds_pending;
+/* 키보드를 연 뒤 표시등을 늦게 보내기 위한 타이머 */
+static esp_timer_handle_t s_leds_timer;
+#define LEDS_AFTER_OPEN_DELAY_US (1500 * 1000)
+/* 키보드로 넘기는 표시등: Caps Lock(0x02), Scroll Lock(0x04) */
+#define LEDS_FORWARDED 0x06
+/* 폴링을 멈춘 뒤 제어 전송을 보내기 전에 기다리는 시간 */
+#define LEDS_POLL_SETTLE_MS 4
 static QueueHandle_t s_event_queue;
 static open_iface_t s_ifaces[MAX_OPEN_IFACES];
 
@@ -141,6 +155,86 @@ static bool device_has_open_mouse(uint8_t addr)
     return false;
 }
 
+/*
+ * 키보드 하나에 표시등 상태를 보낸다 (부트 키보드의 출력 리포트 1바이트).
+ *
+ * 보내는 동안 키보드의 입력 폴링을 잠깐 멈춘다. ESP32-S3의 USB 컨트롤러는 허브 뒤의 저속 장치로 가는
+ * 전송(프리앰블이 붙는 전송)을 한 프레임(1ms)에 두 번 처리하지 못한다 (ESP-IDF hcd_dwc.c의
+ * "The HW can't handle two transactions with preamble in one frame", IDF-12986).
+ * 키 입력 폴링과 이 제어 전송이 같은 프레임에 겹치면 컨트롤러가 포트 오류를 내고 루트 포트를 꺼서,
+ * 허브와 그 뒤의 장치가 모두 끊겼다 다시 붙는다. 폴링을 멈추면 겹칠 전송이 없다.
+ * 멈춘 사이의 키 입력은 키보드가 들고 있다가 폴링이 다시 시작되면 보낸다.
+ */
+static void send_leds(hid_host_device_handle_t handle, uint8_t leds)
+{
+    esp_err_t err = hid_host_device_stop(handle);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "표시등 설정 전 폴링 정지 실패: %s", esp_err_to_name(err));
+        return;
+    }
+    /* 이미 나가고 있던 폴링 전송이 끝나기를 기다린다 */
+    vTaskDelay(pdMS_TO_TICKS(LEDS_POLL_SETTLE_MS));
+
+    err = hid_class_request_set_report(handle, HID_REPORT_TYPE_OUTPUT, 0, &leds, sizeof(leds));
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "표시등 설정 실패: %s", esp_err_to_name(err));
+    } else {
+        ESP_LOGI(TAG, "표시등 설정됨: 0x%02x", leds);
+    }
+
+    err = hid_host_device_start(handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "표시등 설정 후 폴링 재개 실패: %s", esp_err_to_name(err));
+    }
+}
+
+/* 열려 있는 모든 키보드에 지금의 표시등 상태를 보낸다. 장치 이벤트 태스크에서 부른다. */
+static void apply_leds(void)
+{
+    /* 읽기 전에 내린다. 그 뒤에 값이 또 바뀌면 새 요청이 들어온다. */
+    atomic_store(&s_leds_pending, false);
+    const uint8_t leds = s_leds;
+    for (int i = 0; i < MAX_OPEN_IFACES; i++) {
+        if (s_ifaces[i].used && !s_ifaces[i].is_mouse) {
+            send_leds(s_ifaces[i].handle, leds);
+        }
+    }
+}
+
+/* 표시등을 다시 보내라는 요청을 큐에 넣는다. 이미 하나가 기다리고 있으면 넣지 않는다. */
+static void request_leds_update(void)
+{
+    if (s_event_queue == NULL || atomic_exchange(&s_leds_pending, true)) {
+        return;
+    }
+    const device_event_t evt = {.leds_changed = true};
+    if (xQueueSend(s_event_queue, &evt, 0) != pdTRUE) {
+        atomic_store(&s_leds_pending, false);
+        ESP_LOGW(TAG, "이벤트 큐가 가득 차 표시등 요청을 버림");
+    }
+}
+
+static void on_leds_timer(void *arg)
+{
+    request_leds_update();
+}
+
+void usb_kbd_set_leds(uint8_t leds)
+{
+    /*
+     * 표시등 명령은 꼭 필요할 때만 보낸다. 허브 뒤의 저속 키보드에 이 명령(데이터가 붙은 제어 전송)을
+     * 보내면 가끔 USB 전체가 끊겼다 다시 붙는다 (시험에서 약 30번에 1번, 1.5초쯤 입력이 멈춘다).
+     * 그래서 Caps Lock과 Scroll Lock만 넘기고, 값이 그대로면 보내지 않는다. 윈도우는 연결할 때
+     * Num Lock 켜짐(0x01)을 알려 주는데, 이를 거르지 않으면 시작할 때마다 명령이 한 번 나간다.
+     */
+    leds &= LEDS_FORWARDED;
+    if (leds == s_leds) {
+        return;
+    }
+    s_leds = leds;
+    request_leds_update();
+}
+
 static void open_keyboard(hid_host_device_handle_t handle, uint8_t addr)
 {
     open_iface_t *iface = alloc_iface();
@@ -181,6 +275,15 @@ static void open_keyboard(hid_host_device_handle_t handle, uint8_t addr)
         return;
     }
     ESP_LOGI(TAG, "키보드 연결됨");
+    /*
+     * 이미 켜져 있어야 하는 표시등이 있으면 새로 꽂은 키보드에도 켠다. 바로 보내지 않고 조금 뒤에 보낸다.
+     * 키보드를 연 직후, 허브의 다른 장치가 인식되는 중에 제어 전송을 하나 더 보내면 전송이 깨져
+     * USB 스택이 assert로 멈춘 적이 있다.
+     */
+    if (s_leds != 0 && s_leds_timer != NULL) {
+        esp_timer_stop(s_leds_timer); /* 돌고 있지 않으면 오류를 돌려주지만 상관없다 */
+        esp_timer_start_once(s_leds_timer, LEDS_AFTER_OPEN_DELAY_US);
+    }
 }
 
 /*
@@ -351,6 +454,10 @@ static void device_event_task(void *arg)
         /* 모아 둔 것이 있으면 잠깐만 기다리고, 더 오지 않으면 한꺼번에 처리한다 */
         const TickType_t wait = count > 0 ? pdMS_TO_TICKS(IFACE_BATCH_WAIT_MS) : portMAX_DELAY;
         if (xQueueReceive(s_event_queue, &evt, wait) == pdTRUE) {
+            if (evt.leds_changed) {
+                apply_leds();
+                continue;
+            }
             if (evt.event != HID_HOST_DRIVER_EVENT_CONNECTED) {
                 continue;
             }
@@ -375,6 +482,15 @@ esp_err_t usb_kbd_start(usb_kbd_report_cb_t keyboard_cb, usb_mouse_event_cb_t mo
     s_event_queue = xQueueCreate(10, sizeof(device_event_t));
     if (!s_event_queue) {
         return ESP_ERR_NO_MEM;
+    }
+    /* 표시등 타이머는 없어도 키보드 전달에는 지장이 없다. 실패하면 늦게 꽂은 키보드의 표시등만 안 켜진다. */
+    const esp_timer_create_args_t leds_timer_args = {
+        .callback = on_leds_timer,
+        .name = "kbd_leds",
+    };
+    if (esp_timer_create(&leds_timer_args, &s_leds_timer) != ESP_OK) {
+        s_leds_timer = NULL;
+        ESP_LOGW(TAG, "표시등 타이머 생성 실패");
     }
 
     if (xTaskCreatePinnedToCore(usb_lib_task, "usb_lib", 4096,
