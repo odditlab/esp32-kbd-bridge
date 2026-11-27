@@ -1,7 +1,7 @@
 /*
  * esp32-kbd-bridge: USB 키보드 입력을 블루투스 키보드 입력으로 그대로 전달한다.
  *
- *   USB 키보드 ──> usb_kbd ──(8바이트 리포트)──────────> ble_kbd ──> 상대 기기
+ *   USB 키보드 ──> usb_kbd ──(8바이트 리포트)──> keymap ──> ble_kbd ──> 상대 기기
  *   USB 마우스 ──> usb_kbd ──(이동량)──> mouse_relay ──> ble_kbd ──> 상대 기기
  *
  * BOOT 버튼: 짧게 누르면 다음 슬롯으로 전환, 길게 누르면 모든 페어링 삭제.
@@ -18,12 +18,15 @@
 
 #include "ble_kbd.h"
 #include "display.h"
+#include "keymap.h"
 #include "mouse_relay.h"
+#include "slot_config.h"
 #include "status_led.h"
 #include "ui.h"
 #include "usb_kbd.h"
 
 _Static_assert(USB_KBD_REPORT_LEN == BLE_KBD_REPORT_LEN, "USB와 BLE 리포트 길이가 같아야 한다");
+_Static_assert(USB_KBD_REPORT_LEN == KEYMAP_REPORT_LEN, "USB 리포트와 키 변환의 리포트 길이가 같아야 한다");
 
 #define DEVICE_NAME "KBD Bridge"
 
@@ -45,8 +48,12 @@ static const char *TAG = "bridge";
 /* 화면에서 요청한 슬롯. 가장 최근 요청 하나만 둔다. 버튼 태스크가 꺼내서 처리한다. */
 static QueueHandle_t s_slot_requests;
 
-static void on_usb_report(const uint8_t *report)
+static void on_usb_report(const uint8_t *usb_report)
 {
+    /* 지금 슬롯에 지정된 기기 종류에 맞게 키를 바꾼다 (맥, 아이패드의 한/영 키 등) */
+    uint8_t report[KEYMAP_REPORT_LEN];
+    keymap_convert(slot_config_type(ble_kbd_slot()), usb_report, report);
+
     /*
      * 리포트 하나가 빠지면 상대 기기에서 키가 눌린 채로 남을 수 있다
      * (특히 "모든 키 뗌" 리포트). 일시적인 실패는 잠깐 뒤 다시 보낸다.
@@ -176,6 +183,7 @@ void app_main(void)
     }
     ESP_ERROR_CHECK(err);
 
+    slot_config_load();
     const int slot = load_slot();
     ESP_ERROR_CHECK(ble_kbd_start(DEVICE_NAME, slot));
     ESP_ERROR_CHECK(mouse_relay_start());
