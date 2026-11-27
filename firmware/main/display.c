@@ -4,6 +4,7 @@
 #include "freertos/task.h"
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
+#include "driver/ledc.h"
 #include "driver/spi_master.h"
 #include "esp_check.h"
 #include "esp_lcd_panel_io.h"
@@ -11,6 +12,7 @@
 #include "esp_lcd_st7796.h"
 #include "esp_lcd_touch_ft5x06.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "esp_lvgl_port.h"
 
 /* 화면 모듈("3.5 TFT SPI 480X320 V1.0, Capacitive Touch")과 보드를 잇는 핀 */
@@ -43,6 +45,14 @@
 #define ROTATE_MIRROR_X false
 #define ROTATE_MIRROR_Y false
 
+/* 백라이트 밝기는 PWM으로 조절한다 */
+#define BACKLIGHT_LEDC_MODE LEDC_LOW_SPEED_MODE
+#define BACKLIGHT_LEDC_TIMER LEDC_TIMER_0
+#define BACKLIGHT_LEDC_CHANNEL LEDC_CHANNEL_0
+#define BACKLIGHT_PWM_HZ 5000
+#define BACKLIGHT_DUTY_BITS LEDC_TIMER_10_BIT
+#define BACKLIGHT_DUTY_MAX ((1 << 10) - 1)
+
 #define TOUCH_RESET_HOLD_MS 20
 #define TOUCH_BOOT_TIMEOUT_MS 3000
 #define TOUCH_PROBE_PERIOD_MS 50
@@ -51,6 +61,26 @@
 #define TOUCH_READS_SKIPPED_AFTER_ERROR 100
 
 static const char *TAG = "display";
+
+/* 지금 백라이트 밝기(%). LVGL 태스크에서만 읽고 쓴다. -1은 아직 PWM을 켜지 않았다는 뜻이다. */
+static int s_brightness = -1;
+/*
+ * 마지막 활동 시각 (부팅 뒤 마이크로초). LVGL 태스크에서만 읽고 쓴다.
+ * LVGL의 lv_display_get_inactive_time()은 32비트 밀리초라 49.7일 뒤 0으로 돌아가서,
+ * 꺼져 있던 화면이 다시 켜진다. 그래서 쓰지 않는다.
+ */
+static int64_t s_last_activity_us;
+
+void display_note_activity(void)
+{
+    s_last_activity_us = esp_timer_get_time();
+}
+
+uint32_t display_idle_seconds(void)
+{
+    const int64_t idle_seconds = (esp_timer_get_time() - s_last_activity_us) / 1000000;
+    return idle_seconds > UINT32_MAX ? UINT32_MAX : (uint32_t)idle_seconds;
+}
 
 static esp_err_t panel_start(esp_lcd_panel_io_handle_t *io, esp_lcd_panel_handle_t *panel)
 {
@@ -90,14 +120,45 @@ static esp_err_t panel_start(esp_lcd_panel_io_handle_t *io, esp_lcd_panel_handle
     return ESP_OK;
 }
 
-static esp_err_t backlight_on(void)
+static esp_err_t backlight_start(void)
 {
-    const gpio_config_t config = {
-        .pin_bit_mask = BIT64(PIN_LCD_BACKLIGHT),
-        .mode = GPIO_MODE_OUTPUT,
+    const ledc_timer_config_t timer = {
+        .speed_mode = BACKLIGHT_LEDC_MODE,
+        .timer_num = BACKLIGHT_LEDC_TIMER,
+        .duty_resolution = BACKLIGHT_DUTY_BITS,
+        .freq_hz = BACKLIGHT_PWM_HZ,
+        .clk_cfg = LEDC_AUTO_CLK,
     };
-    ESP_RETURN_ON_ERROR(gpio_config(&config), TAG, "백라이트 핀 설정 실패");
-    return gpio_set_level(PIN_LCD_BACKLIGHT, 1);
+    ESP_RETURN_ON_ERROR(ledc_timer_config(&timer), TAG, "백라이트 타이머 설정 실패");
+
+    const ledc_channel_config_t channel = {
+        .gpio_num = PIN_LCD_BACKLIGHT,
+        .speed_mode = BACKLIGHT_LEDC_MODE,
+        .channel = BACKLIGHT_LEDC_CHANNEL,
+        .timer_sel = BACKLIGHT_LEDC_TIMER,
+        .duty = BACKLIGHT_DUTY_MAX,
+    };
+    ESP_RETURN_ON_ERROR(ledc_channel_config(&channel), TAG, "백라이트 채널 설정 실패");
+    s_brightness = 100;
+    display_note_activity();
+    return ESP_OK;
+}
+
+void display_set_brightness(int percent)
+{
+    if (s_brightness < 0) {
+        return;
+    }
+    percent = percent < 0 ? 0 : (percent > 100 ? 100 : percent);
+    if (percent == s_brightness) {
+        return;
+    }
+    const uint32_t duty = (uint32_t)percent * BACKLIGHT_DUTY_MAX / 100;
+    if (ledc_set_duty(BACKLIGHT_LEDC_MODE, BACKLIGHT_LEDC_CHANNEL, duty) == ESP_OK &&
+        ledc_update_duty(BACKLIGHT_LEDC_MODE, BACKLIGHT_LEDC_CHANNEL) == ESP_OK) {
+        s_brightness = percent;
+        ESP_LOGI(TAG, "백라이트 %d%%", percent);
+    }
 }
 
 /*
@@ -113,6 +174,8 @@ static void on_touch_read(lv_indev_t *indev, lv_indev_data_t *data)
 
     /* 읽기에 실패하면 한동안 읽지 않는다. 칩이 죽었을 때 오류 로그가 쏟아지는 것을 막는다. */
     static uint32_t skip_reads;
+    /* 화면이 꺼진 상태에서 시작된 터치는 화면만 깨우고, 손을 뗄 때까지 버튼에 전달하지 않는다. */
+    static bool wake_only;
 
     data->state = LV_INDEV_STATE_RELEASED;
     if (skip_reads > 0) {
@@ -121,13 +184,25 @@ static void on_touch_read(lv_indev_t *indev, lv_indev_data_t *data)
     }
     if (esp_lcd_touch_read_data(touch) != ESP_OK) {
         skip_reads = TOUCH_READS_SKIPPED_AFTER_ERROR;
+        /* 읽지 못하는 동안 손을 뗐을 수 있다. 다음 터치를 삼키지 않도록 되돌린다. */
+        wake_only = false;
         return;
     }
-    if (esp_lcd_touch_get_data(touch, &point, &count, 1) == ESP_OK && count > 0) {
-        data->point.x = point.x;
-        data->point.y = point.y;
-        data->state = LV_INDEV_STATE_PRESSED;
+    const bool touched = esp_lcd_touch_get_data(touch, &point, &count, 1) == ESP_OK && count > 0;
+    if (!touched) {
+        wake_only = false;
+        return;
     }
+    display_note_activity();
+    if (s_brightness == 0) {
+        wake_only = true;
+    }
+    if (wake_only) {
+        return;
+    }
+    data->point.x = point.x;
+    data->point.y = point.y;
+    data->state = LV_INDEV_STATE_PRESSED;
 }
 
 static esp_err_t touch_register(lv_display_t *display, esp_lcd_touch_handle_t touch)
@@ -250,7 +325,7 @@ esp_err_t display_start(void)
         ESP_LOGW(TAG, "터치 칩 응답 없음, 화면만 사용");
     }
 
-    ESP_RETURN_ON_ERROR(backlight_on(), TAG, "백라이트 켜기 실패");
+    ESP_RETURN_ON_ERROR(backlight_start(), TAG, "백라이트 켜기 실패");
     ESP_LOGI(TAG, "화면 시작됨 (%dx%d)", DISPLAY_WIDTH, DISPLAY_HEIGHT);
     return ESP_OK;
 }
