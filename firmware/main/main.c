@@ -1,7 +1,8 @@
 /*
  * esp32-kbd-bridge: USB 키보드 입력을 블루투스 키보드 입력으로 그대로 전달한다.
  *
- *   USB 키보드 ──> usb_kbd ──(8바이트 리포트)──> ble_kbd ──> 상대 기기
+ *   USB 키보드 ──> usb_kbd ──(8바이트 리포트)──────────> ble_kbd ──> 상대 기기
+ *   USB 마우스 ──> usb_kbd ──(이동량)──> mouse_relay ──> ble_kbd ──> 상대 기기
  *
  * BOOT 버튼: 짧게 누르면 다음 슬롯으로 전환, 길게 누르면 모든 페어링 삭제.
  */
@@ -14,6 +15,7 @@
 #include "nvs_flash.h"
 
 #include "ble_kbd.h"
+#include "mouse_relay.h"
 #include "status_led.h"
 #include "usb_kbd.h"
 
@@ -152,7 +154,8 @@ void app_main(void)
 
     const int slot = load_slot();
     ESP_ERROR_CHECK(ble_kbd_start(DEVICE_NAME, slot));
-    ESP_ERROR_CHECK(usb_kbd_start(on_usb_report));
+    ESP_ERROR_CHECK(mouse_relay_start());
+    ESP_ERROR_CHECK(usb_kbd_start(on_usb_report, mouse_relay_push));
     ESP_ERROR_CHECK(button_start());
 
     /* LED는 없어도 동작에 지장이 없으므로 실패해도 계속한다 */

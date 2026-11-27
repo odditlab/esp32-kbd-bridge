@@ -18,8 +18,21 @@
 #include "host/util/util.h"
 #include "host/ble_store.h"
 #include "services/gap/ble_svc_gap.h"
+#include "os/os_mbuf.h"
 
 #define REPORT_ID_KEYBOARD 1
+#define REPORT_ID_MOUSE 2
+
+/* 마우스 리포트: 버튼 1 + X 2 + Y 2 + 휠 1 바이트 */
+#define MOUSE_REPORT_LEN 6
+/* 리포트 맵에 선언한 버튼 5개만 보낸다 */
+#define MOUSE_BUTTON_MASK 0x1F
+
+/*
+ * 전송 버퍼(mbuf)가 이보다 적게 남으면 마우스 리포트를 보내지 않는다.
+ * 버퍼가 바닥나면 ESP-IDF의 HID 코드가 assert로 보드를 재시작시킨다.
+ */
+#define MIN_FREE_MBUFS 6
 
 /*
  * 블루투스 HID 기기는 배터리 잔량을 알려 주는데 기본값이 0%라 윈도우가 경고를 띄운다.
@@ -86,6 +99,41 @@ static const uint8_t s_report_map[] = {
     0x19, 0x00,        //   Usage Minimum (0)
     0x29, 0xFF,        //   Usage Maximum (255)
     0x81, 0x00,        //   Input (Data,Array)     키 6개
+    0xC0,              // End Collection
+
+    /* 마우스: 버튼 5개, X/Y 16비트 상대값, 휠 8비트 */
+    0x05, 0x01,        // Usage Page (Generic Desktop)
+    0x09, 0x02,        // Usage (Mouse)
+    0xA1, 0x01,        // Collection (Application)
+    0x85, REPORT_ID_MOUSE, //   Report ID
+    0x09, 0x01,        //   Usage (Pointer)
+    0xA1, 0x00,        //   Collection (Physical)
+    0x05, 0x09,        //     Usage Page (Button)
+    0x19, 0x01,        //     Usage Minimum (1)
+    0x29, 0x05,        //     Usage Maximum (5)
+    0x15, 0x00,        //     Logical Minimum (0)
+    0x25, 0x01,        //     Logical Maximum (1)
+    0x95, 0x05,        //     Report Count (5)
+    0x75, 0x01,        //     Report Size (1)
+    0x81, 0x02,        //     Input (Data,Var,Abs)  버튼
+    0x95, 0x01,        //     Report Count (1)
+    0x75, 0x03,        //     Report Size (3)
+    0x81, 0x03,        //     Input (Const)         채움
+    0x05, 0x01,        //     Usage Page (Generic Desktop)
+    0x09, 0x30,        //     Usage (X)
+    0x09, 0x31,        //     Usage (Y)
+    0x16, 0x01, 0x80,  //     Logical Minimum (-32767)
+    0x26, 0xFF, 0x7F,  //     Logical Maximum (32767)
+    0x75, 0x10,        //     Report Size (16)
+    0x95, 0x02,        //     Report Count (2)
+    0x81, 0x06,        //     Input (Data,Var,Rel)  X, Y
+    0x09, 0x38,        //     Usage (Wheel)
+    0x15, 0x81,        //     Logical Minimum (-127)
+    0x25, 0x7F,        //     Logical Maximum (127)
+    0x75, 0x08,        //     Report Size (8)
+    0x95, 0x01,        //     Report Count (1)
+    0x81, 0x06,        //     Input (Data,Var,Rel)  휠
+    0xC0,              //   End Collection
     0xC0,              // End Collection
 };
 
@@ -408,4 +456,21 @@ esp_err_t ble_kbd_send_report(const uint8_t *report)
     uint8_t buffer[BLE_KBD_REPORT_LEN];
     memcpy(buffer, report, sizeof(buffer));
     return esp_hidd_dev_input_set(s_hid_dev, 0, REPORT_ID_KEYBOARD, buffer, sizeof(buffer));
+}
+
+esp_err_t ble_kbd_send_mouse(uint8_t buttons, int16_t dx, int16_t dy, int8_t wheel)
+{
+    if (!s_connected || !s_hid_dev) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (os_msys_num_free() < MIN_FREE_MBUFS) {
+        return ESP_ERR_NO_MEM;
+    }
+    uint8_t buffer[MOUSE_REPORT_LEN] = {
+        buttons & MOUSE_BUTTON_MASK,
+        (uint8_t)(dx & 0xFF), (uint8_t)((uint16_t)dx >> 8),
+        (uint8_t)(dy & 0xFF), (uint8_t)((uint16_t)dy >> 8),
+        (uint8_t)wheel,
+    };
+    return esp_hidd_dev_input_set(s_hid_dev, 0, REPORT_ID_MOUSE, buffer, sizeof(buffer));
 }

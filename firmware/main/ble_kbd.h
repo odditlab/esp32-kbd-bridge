@@ -34,3 +34,10 @@ esp_err_t ble_kbd_forget_all(void);
  * 연결되어 있지 않으면 ESP_ERR_INVALID_STATE를 돌려준다.
  */
 esp_err_t ble_kbd_send_report(const uint8_t *report);
+
+/**
+ * 마우스 입력을 상대 기기로 보낸다.
+ * buttons: 비트 0 = 왼쪽, 1 = 오른쪽, 2 = 가운데, 3 = 뒤로, 4 = 앞으로. dx, dy, wheel은 상대 이동량.
+ * 연결되어 있지 않으면 ESP_ERR_INVALID_STATE, 전송 버퍼가 모자라면 ESP_ERR_NO_MEM.
+ */
+esp_err_t ble_kbd_send_mouse(uint8_t buttons, int16_t dx, int16_t dy, int8_t wheel);
