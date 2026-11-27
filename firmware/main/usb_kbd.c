@@ -328,9 +328,9 @@ static bool try_open_mouse(hid_host_device_handle_t handle, uint8_t addr)
         hid_host_device_close(handle);
         return false;
     }
-    ESP_LOGI(TAG, "마우스 형식: 버튼 %d개, X %d비트, Y %d비트, 휠 %d비트, 리포트 ID %s",
+    ESP_LOGI(TAG, "마우스 형식: 버튼 %d개, X %d비트, Y %d비트, 휠 %d비트, 가로 스크롤 %d비트, 리포트 ID %s",
              iface->layout.buttons.bits, iface->layout.x.bits, iface->layout.y.bits,
-             iface->layout.wheel.bits, iface->layout.has_report_id ? "있음" : "없음");
+             iface->layout.wheel.bits, iface->layout.pan.bits, iface->layout.has_report_id ? "있음" : "없음");
 
     /* 디스크립터에 적힌 형식(리포트 프로토콜)으로 받는다. 대부분 기본값이라 실패해도 계속한다. */
     err = hid_class_request_set_protocol(handle, HID_REPORT_PROTOCOL_REPORT);

@@ -7,7 +7,7 @@
 /*
  * USB 마우스의 입력 리포트 해석.
  *
- * 마우스마다 리포트 형식이 다르다 (버튼 수, X/Y가 8/12/16비트, 휠 유무, 리포트 ID 유무).
+ * 마우스마다 리포트 형식이 다르다 (버튼 수, X/Y가 8/12/16비트, 휠과 가로 스크롤 유무, 리포트 ID 유무).
  * 형식은 HID 리포트 디스크립터에 적혀 있으므로, 그것을 읽어 각 값의 위치를 찾아 둔 뒤
  * 들어오는 리포트에서 값을 꺼낸다. ESP-IDF에 의존하지 않아 PC에서도 시험할 수 있다.
  */
@@ -25,6 +25,7 @@ typedef struct {
     hid_field_t x;
     hid_field_t y;
     hid_field_t wheel;
+    hid_field_t pan; /* 가로 스크롤 (Consumer 페이지의 AC Pan) */
 } hid_mouse_layout_t;
 
 typedef struct {
@@ -32,6 +33,7 @@ typedef struct {
     int16_t dx;
     int16_t dy;
     int8_t wheel;
+    int8_t pan; /* 가로 스크롤. 양수가 오른쪽 */
 } hid_mouse_event_t;
 
 /**

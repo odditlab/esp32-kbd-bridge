@@ -24,10 +24,12 @@
 
 #define PAGE_GENERIC_DESKTOP 0x01
 #define PAGE_BUTTON 0x09
+#define PAGE_CONSUMER 0x0C
 #define USAGE_MOUSE 0x02
 #define USAGE_X 0x30
 #define USAGE_Y 0x31
 #define USAGE_WHEEL 0x38
+#define USAGE_AC_PAN 0x0238 /* Consumer 페이지: 가로 스크롤 */
 
 #define LONG_ITEM_PREFIX 0xFE
 #define MAX_LOCAL_USAGES 16
@@ -121,6 +123,10 @@ static void handle_input(parser_t *p, uint32_t flags, hid_mouse_layout_t *layout
                     layout->y = field;
                 } else if (usage == USAGE_WHEEL && layout->wheel.bits == 0) {
                     layout->wheel = field;
+                }
+            } else if (p->usage_page == PAGE_CONSUMER) {
+                if (usage == USAGE_AC_PAN && layout->pan.bits == 0) {
+                    layout->pan = field;
                 }
             }
         }
@@ -270,5 +276,8 @@ bool hid_mouse_decode(const hid_mouse_layout_t *layout, const uint8_t *report, s
     event->wheel = read_bits(body, body_len, layout->wheel, &raw)
                        ? (int8_t)clamp(sign_extend(raw, layout->wheel.bits), INT8_MIN + 1, INT8_MAX)
                        : 0;
+    event->pan = read_bits(body, body_len, layout->pan, &raw)
+                     ? (int8_t)clamp(sign_extend(raw, layout->pan.bits), INT8_MIN + 1, INT8_MAX)
+                     : 0;
     return true;
 }
