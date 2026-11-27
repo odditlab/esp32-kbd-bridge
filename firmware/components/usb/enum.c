@@ -233,6 +233,13 @@ static inline uint8_t get_configuration_descriptor_index(uint8_t bConfigurationV
  */
 static esp_err_t stage_cancel(void); /* esp32-kbd-bridge patch: forward declaration */
 
+/*
+ * esp32-kbd-bridge patch: true only while a device rejected by the application's filter is being
+ * cancelled. ext_port.c reads it (same task, synchronously) to tell a deliberate rejection from an
+ * enumeration failure, which it retries.
+ */
+bool enum_cancel_is_filter_reject = false;
+
 static esp_err_t select_active_configuration(void)
 {
     // This configuration value must be zero or match a configuration value from a configuration descriptor.
@@ -267,7 +274,10 @@ static esp_err_t select_active_configuration(void)
          * and the hub's remaining ports are never enumerated. Run the cancel stage right away instead.
          */
         p_enum_driver->single_thread.stage = ENUM_STAGE_CANCEL;
-        return stage_cancel();
+        enum_cancel_is_filter_reject = true;
+        const esp_err_t cancel_ret = stage_cancel();
+        enum_cancel_is_filter_reject = false;
+        return cancel_ret;
     }
 
     // Set configuration descriptor
