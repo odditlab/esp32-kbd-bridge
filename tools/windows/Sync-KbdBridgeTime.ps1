@@ -35,7 +35,11 @@ $ErrorActionPreference = 'Stop'
 
 $CurrentTimeServiceUuid = [Guid]'00001805-0000-1000-8000-00805f9b34fb'
 $CurrentTimeUuid = [Guid]'00002a2b-0000-1000-8000-00805f9b34fb'
+# Shown at the start of every run, so a log tells which version of the script produced it.
+$ScriptVersion = '3 (2026-11-28)'
 $AsyncTimeoutMs = 15000
+$MaxAttempts = 3
+$RetryDelaySeconds = 2
 
 function Write-Info([string]$Message) {
     if (-not $Quiet) {
@@ -73,6 +77,20 @@ function Wait-Async($Operation, [Type]$ResultType) {
     return $task.Result
 }
 
+# Which Bluetooth step is running. Shown when a step fails, so the message says where.
+$script:Step = 'starting'
+
+# Describes an error by its innermost cause. A failed Bluetooth call reaches PowerShell wrapped
+# twice (MethodInvocationException, then AggregateException: "One or more errors occurred"),
+# which hides the real message and error code.
+function Get-ErrorText($ErrorRecord) {
+    $exception = $ErrorRecord.Exception
+    while ($null -ne $exception.InnerException) {
+        $exception = $exception.InnerException
+    }
+    return '{0} (0x{1:X8}, {2})' -f $exception.Message, $exception.HResult, $exception.GetType().Name
+}
+
 # Current Time value: year (2 bytes, little endian), month, day, hour, minute, second,
 # day of week (1 = Monday ... 7 = Sunday), fractions of a second, adjust reason.
 function Get-CurrentTimeBytes {
@@ -99,12 +117,26 @@ function Close-Quietly($Object) {
     }
 }
 
+# Finds the time service. Windows remembers a paired device's services, so ask its memory
+# (Cached) first: that needs no radio traffic. Only if the service is not there, ask the device
+# itself (Uncached), which is needed once after a firmware update added the service.
+# Asking the device can fail with 0x80070016 even when everything is fine (issue #16).
+function Find-TimeService($Device) {
+    $resultType = [Windows.Devices.Bluetooth.GenericAttributeProfile.GattDeviceServicesResult]
+    $script:Step = 'finding the time service (cached)'
+    $result = Wait-Async ($Device.GetGattServicesForUuidAsync($CurrentTimeServiceUuid, [Windows.Devices.Bluetooth.BluetoothCacheMode]::Cached)) $resultType
+    if ($result.Status -eq 'Success' -and $result.Services.Count -gt 0) {
+        return $result
+    }
+    $script:Step = 'finding the time service (uncached)'
+    return Wait-Async ($Device.GetGattServicesForUuidAsync($CurrentTimeServiceUuid, [Windows.Devices.Bluetooth.BluetoothCacheMode]::Uncached)) $resultType
+}
+
 # Returns $true if the time was written to this device.
 function Send-Time($Device) {
-    $uncached = [Windows.Devices.Bluetooth.BluetoothCacheMode]::Uncached
+    $cached = [Windows.Devices.Bluetooth.BluetoothCacheMode]::Cached
 
-    $servicesResult = Wait-Async ($Device.GetGattServicesForUuidAsync($CurrentTimeServiceUuid, $uncached)) `
-        ([Windows.Devices.Bluetooth.GenericAttributeProfile.GattDeviceServicesResult])
+    $servicesResult = Find-TimeService $Device
     if ($servicesResult.Status -ne 'Success' -or $servicesResult.Services.Count -eq 0) {
         Write-Warning "No Current Time Service on '$($Device.Name)' (status: $($servicesResult.Status)). The firmware may be too old, or the device may need to be removed and paired again."
         return $false
@@ -112,7 +144,8 @@ function Send-Time($Device) {
     $service = $servicesResult.Services[0]
 
     try {
-        $characteristicsResult = Wait-Async ($service.GetCharacteristicsForUuidAsync($CurrentTimeUuid, $uncached)) `
+        $script:Step = 'finding the time characteristic'
+        $characteristicsResult = Wait-Async ($service.GetCharacteristicsForUuidAsync($CurrentTimeUuid, $cached)) `
             ([Windows.Devices.Bluetooth.GenericAttributeProfile.GattCharacteristicsResult])
         if ($characteristicsResult.Status -ne 'Success' -or $characteristicsResult.Characteristics.Count -eq 0) {
             Write-Warning "No Current Time characteristic on '$($Device.Name)' (status: $($characteristicsResult.Status))."
@@ -126,6 +159,7 @@ function Send-Time($Device) {
         # DataWriter.DetachBuffer() returns is a raw COM object, and PowerShell then fails to
         # find the method ("no overload for argument count 1").
         $buffer = [System.Runtime.InteropServices.WindowsRuntime.WindowsRuntimeBufferExtensions]::AsBuffer($bytes)
+        $script:Step = 'writing the time'
         $status = Wait-Async ($characteristicsResult.Characteristics[0].WriteValueAsync($buffer)) `
             ([Windows.Devices.Bluetooth.GenericAttributeProfile.GattCommunicationStatus])
         if ($status -ne 'Success') {
@@ -138,6 +172,8 @@ function Send-Time($Device) {
         Close-Quietly $service
     }
 }
+
+Write-Info "Sync-KbdBridgeTime.ps1 version $ScriptVersion"
 
 $selector = [Windows.Devices.Bluetooth.BluetoothLEDevice]::GetDeviceSelectorFromPairingState($true)
 $paired = Wait-Async ([Windows.Devices.Enumeration.DeviceInformation]::FindAllAsync($selector)) `
@@ -161,16 +197,24 @@ foreach ($info in $paired) {
             continue
         }
         $found++
+        Write-Info ("Found '{0}', address {1:X12}, connected" -f $device.Name, $device.BluetoothAddress)
         # A Bluetooth error or timeout on one device must not stop the others, and must end in
-        # exit code 3 rather than a raw PowerShell error.
-        try {
-            if (Send-Time $device) {
-                $sent++
-                Write-Info "Time sent to '$($device.Name)': $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
+        # exit code 3 rather than a raw PowerShell error. Bluetooth calls fail now and then right
+        # after the device connects, so try a few times before giving up.
+        for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
+            try {
+                if (Send-Time $device) {
+                    $sent++
+                    Write-Info "Time sent to '$($device.Name)': $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
+                }
+                break
             }
-        }
-        catch {
-            Write-Warning "Sending the time to '$($device.Name)' failed: $($_.Exception.Message)"
+            catch {
+                Write-Warning "Attempt $attempt of $MaxAttempts for '$($device.Name)' failed while $($script:Step): $(Get-ErrorText $_)"
+                if ($attempt -lt $MaxAttempts) {
+                    Start-Sleep -Seconds $RetryDelaySeconds
+                }
+            }
         }
     }
     finally {
