@@ -17,7 +17,7 @@
 static const char *const TYPE_NAMES[DEVICE_TYPE_COUNT] = {
     [DEVICE_TYPE_WINDOWS] = "Win",
     [DEVICE_TYPE_MAC] = "Mac",
-    [DEVICE_TYPE_IPAD] = "iPad",
+    [DEVICE_TYPE_IOS] = "iOS",
     [DEVICE_TYPE_ANDROID] = "Android",
 };
 
@@ -56,7 +56,7 @@ static bool add_key(uint8_t *keys, uint8_t key)
     return false;
 }
 
-/* 한/영 키를 Ctrl+Space로 바꾼다 (맥, 아이패드의 입력 소스 전환 단축키) */
+/* 한/영 키를 Ctrl+Space로 바꾼다 (맥, iOS의 입력 소스 전환 단축키) */
 static bool hangul_to_ctrl_space(uint8_t *report)
 {
     uint8_t *keys = report + KEYS_OFFSET;
@@ -82,7 +82,7 @@ bool keymap_convert(device_type_t type, const uint8_t *in, uint8_t *out)
     }
     switch (type) {
     case DEVICE_TYPE_MAC:
-    case DEVICE_TYPE_IPAD:
+    case DEVICE_TYPE_IOS:
         return hangul_to_ctrl_space(out);
     default:
         return false;

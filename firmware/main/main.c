@@ -50,7 +50,7 @@ static QueueHandle_t s_slot_requests;
 
 static void on_usb_report(const uint8_t *usb_report)
 {
-    /* 지금 슬롯에 지정된 기기 종류에 맞게 키를 바꾼다 (맥, 아이패드의 한/영 키 등) */
+    /* 지금 슬롯에 지정된 기기 종류에 맞게 키를 바꾼다 (맥, iOS의 한/영 키 등) */
     uint8_t report[KEYMAP_REPORT_LEN];
     keymap_convert(slot_config_type(ble_kbd_slot()), usb_report, report);
 
@@ -134,7 +134,10 @@ static void button_task(void *arg)
             held_ms += BUTTON_POLL_MS;
             if (held_ms >= BUTTON_LONG_PRESS_MS && !long_press_done) {
                 long_press_done = true;
-                ble_kbd_forget_all();
+                /* 페어링을 실제로 지웠을 때만 화면의 슬롯을 비운다 */
+                if (ble_kbd_forget_all() == ESP_OK) {
+                    slot_config_clear_paired();
+                }
             }
         } else {
             if (held_ms >= BUTTON_DEBOUNCE_MS && !long_press_done) {
