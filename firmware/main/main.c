@@ -5,8 +5,10 @@
  *   USB 마우스 ──> usb_kbd ──(이동량)──> mouse_relay ──> ble_kbd ──> 상대 기기
  *
  * BOOT 버튼: 짧게 누르면 다음 슬롯으로 전환, 길게 누르면 모든 페어링 삭제.
+ * 터치 화면: 슬롯 버튼을 누르면 그 슬롯으로 전환.
  */
 #include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
 #include "freertos/task.h"
 #include "driver/gpio.h"
 #include "esp_err.h"
@@ -15,8 +17,10 @@
 #include "nvs_flash.h"
 
 #include "ble_kbd.h"
+#include "display.h"
 #include "mouse_relay.h"
 #include "status_led.h"
+#include "ui.h"
 #include "usb_kbd.h"
 
 _Static_assert(USB_KBD_REPORT_LEN == BLE_KBD_REPORT_LEN, "USB와 BLE 리포트 길이가 같아야 한다");
@@ -37,6 +41,9 @@ _Static_assert(USB_KBD_REPORT_LEN == BLE_KBD_REPORT_LEN, "USB와 BLE 리포트 �
 #define NVS_KEY_SLOT "slot"
 
 static const char *TAG = "bridge";
+
+/* 화면에서 요청한 슬롯. 가장 최근 요청 하나만 둔다. 버튼 태스크가 꺼내서 처리한다. */
+static QueueHandle_t s_slot_requests;
 
 static void on_usb_report(const uint8_t *report)
 {
@@ -90,15 +97,23 @@ static void save_slot(int slot)
     }
 }
 
-static void switch_to_next_slot(void)
+static void switch_to_slot(int slot)
 {
-    const int next = (ble_kbd_slot() + 1) % BLE_KBD_SLOT_COUNT;
-    esp_err_t err = ble_kbd_switch_slot(next);
+    if (slot < 0 || slot >= BLE_KBD_SLOT_COUNT || slot == ble_kbd_slot()) {
+        return;
+    }
+    esp_err_t err = ble_kbd_switch_slot(slot);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "슬롯 전환 실패: %s", esp_err_to_name(err));
         return;
     }
-    save_slot(next);
+    save_slot(slot);
+}
+
+/* 화면(LVGL 태스크)에서 불린다. 전환은 시간이 걸리므로 요청만 남기고 바로 돌아간다. */
+static void on_ui_slot_request(int slot)
+{
+    xQueueOverwrite(s_slot_requests, &slot);
 }
 
 static void button_task(void *arg)
@@ -116,10 +131,15 @@ static void button_task(void *arg)
             }
         } else {
             if (held_ms >= BUTTON_DEBOUNCE_MS && !long_press_done) {
-                switch_to_next_slot();
+                switch_to_slot((ble_kbd_slot() + 1) % BLE_KBD_SLOT_COUNT);
             }
             held_ms = 0;
             long_press_done = false;
+        }
+
+        int requested_slot;
+        if (xQueueReceive(s_slot_requests, &requested_slot, 0) == pdTRUE) {
+            switch_to_slot(requested_slot);
         }
         vTaskDelay(pdMS_TO_TICKS(BUTTON_POLL_MS));
     }
@@ -135,6 +155,10 @@ static esp_err_t button_start(void)
     esp_err_t err = gpio_config(&config);
     if (err != ESP_OK) {
         return err;
+    }
+    s_slot_requests = xQueueCreate(1, sizeof(int));
+    if (s_slot_requests == NULL) {
+        return ESP_ERR_NO_MEM;
     }
     if (xTaskCreate(button_task, "button", 4096, NULL, 3, NULL) != pdTRUE) {
         return ESP_ERR_NO_MEM;
@@ -161,6 +185,10 @@ void app_main(void)
     /* LED는 없어도 동작에 지장이 없으므로 실패해도 계속한다 */
     if (status_led_start() != ESP_OK) {
         ESP_LOGW(TAG, "상태 LED 없이 계속함");
+    }
+    /* 화면도 없어도 키보드 전달에는 지장이 없다 */
+    if (display_start() != ESP_OK || ui_start(on_ui_slot_request) != ESP_OK) {
+        ESP_LOGW(TAG, "화면 없이 계속함");
     }
     ESP_LOGI(TAG, "준비됨: 블루투스 이름 \"%s\", 슬롯 %d", DEVICE_NAME, slot + 1);
 }
