@@ -38,12 +38,21 @@
 #define DRAW_BUFFER_LINES 40
 
 /*
- * 가로 방향으로 쓰기 위한 회전 설정. 화면과 터치에 같은 값을 쓴다.
+ * 가로 방향으로 쓰기 위한 회전 설정.
  * 화면이 거꾸로 보이면 MIRROR_X와 MIRROR_Y를 둘 다 뒤집는다.
  */
 #define ROTATE_SWAP_XY true
 #define ROTATE_MIRROR_X false
 #define ROTATE_MIRROR_Y false
+
+/*
+ * 터치 좌표의 회전 설정. 뒤집기는 패널 본래 방향(세로 320x480)의 축에 먼저 적용되고, 그 뒤 X와 Y가 바뀐다.
+ * 이 모듈은 터치의 세로 방향(가로로 눕힌 화면 기준)이 화면과 반대라서 본래의 X축을 뒤집는다.
+ * 뒤집지 않으면 화면 위쪽을 눌렀을 때 아래쪽 좌표가 나온다.
+ */
+#define TOUCH_SWAP_XY true
+#define TOUCH_MIRROR_X true
+#define TOUCH_MIRROR_Y false
 
 /* 백라이트 밝기는 PWM으로 조절한다 */
 #define BACKLIGHT_LEDC_MODE LEDC_LOW_SPEED_MODE
@@ -273,14 +282,14 @@ static esp_err_t touch_start(esp_lcd_touch_handle_t *touch)
     ESP_RETURN_ON_ERROR(esp_lcd_new_panel_io_i2c(bus, &io_config, &io), TAG, "터치 IO 생성 실패");
 
     const esp_lcd_touch_config_t touch_config = {
-        .x_max = PANEL_NATIVE_WIDTH,
-        .y_max = PANEL_NATIVE_HEIGHT,
+        .x_max = PANEL_NATIVE_WIDTH - 1,
+        .y_max = PANEL_NATIVE_HEIGHT - 1,
         .rst_gpio_num = GPIO_NUM_NC,
         .int_gpio_num = GPIO_NUM_NC,
         .flags = {
-            .swap_xy = ROTATE_SWAP_XY,
-            .mirror_x = ROTATE_MIRROR_X,
-            .mirror_y = ROTATE_MIRROR_Y,
+            .swap_xy = TOUCH_SWAP_XY,
+            .mirror_x = TOUCH_MIRROR_X,
+            .mirror_y = TOUCH_MIRROR_Y,
         },
     };
     return esp_lcd_touch_new_i2c_ft5x06(io, &touch_config, touch);

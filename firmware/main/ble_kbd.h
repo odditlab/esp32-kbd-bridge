@@ -10,6 +10,16 @@
 /* 기기를 등록할 수 있는 슬롯 수. 슬롯마다 블루투스 주소가 달라 서로 다른 키보드로 보인다. */
 #define BLE_KBD_SLOT_COUNT 3
 
+/**
+ * 상대 기기가 알려 준 키보드 표시등 상태가 바뀔 때 불린다.
+ * leds는 HID 표시등 비트다: 0x01 Num Lock, 0x02 Caps Lock, 0x04 Scroll Lock.
+ * 연결이 끊기면 0으로 불린다. 블루투스 태스크에서 불리므로 오래 걸리는 일을 하면 안 된다.
+ */
+typedef void (*ble_kbd_leds_cb_t)(uint8_t leds);
+
+/** 표시등 상태를 받을 콜백을 정한다. ble_kbd_start() 전에 부른다. */
+void ble_kbd_set_leds_callback(ble_kbd_leds_cb_t callback);
+
 /** 블루투스 키보드를 시작하고, 주어진 슬롯(0부터)에서 페어링 가능한 상태(광고)로 만든다. */
 esp_err_t ble_kbd_start(const char *device_name, int slot);
 
