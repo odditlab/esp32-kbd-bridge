@@ -18,6 +18,7 @@ static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
 static int32_t s_dx;
 static int32_t s_dy;
 static int32_t s_wheel;
+static int32_t s_pan;
 static uint8_t s_buttons;
 
 static int32_t clamp(int32_t value, int32_t low, int32_t high)
@@ -31,6 +32,7 @@ void mouse_relay_push(const hid_mouse_event_t *event)
     s_dx += event->dx;
     s_dy += event->dy;
     s_wheel += event->wheel;
+    s_pan += event->pan;
     s_buttons = event->buttons;
     portEXIT_CRITICAL(&s_lock);
 }
@@ -47,20 +49,22 @@ static void relay_task(void *arg)
         const int16_t dx = (int16_t)clamp(s_dx, -INT16_MAX, INT16_MAX);
         const int16_t dy = (int16_t)clamp(s_dy, -INT16_MAX, INT16_MAX);
         const int8_t wheel = (int8_t)clamp(s_wheel, -INT8_MAX, INT8_MAX);
+        const int8_t pan = (int8_t)clamp(s_pan, -INT8_MAX, INT8_MAX);
         const uint8_t buttons = s_buttons;
         portEXIT_CRITICAL(&s_lock);
 
-        if (dx == 0 && dy == 0 && wheel == 0 && buttons == sent_buttons) {
+        if (dx == 0 && dy == 0 && wheel == 0 && pan == 0 && buttons == sent_buttons) {
             continue;
         }
 
-        const esp_err_t err = ble_kbd_send_mouse(buttons, dx, dy, wheel);
+        const esp_err_t err = ble_kbd_send_mouse(buttons, dx, dy, wheel, pan);
         if (err == ESP_OK) {
             /* 보낸 만큼만 뺀다. 보내는 사이에 새로 들어온 이동량은 남는다. */
             portENTER_CRITICAL(&s_lock);
             s_dx -= dx;
             s_dy -= dy;
             s_wheel -= wheel;
+            s_pan -= pan;
             portEXIT_CRITICAL(&s_lock);
             sent_buttons = buttons;
         } else if (err != ESP_ERR_NO_MEM) {
@@ -72,6 +76,7 @@ static void relay_task(void *arg)
             s_dx = 0;
             s_dy = 0;
             s_wheel = 0;
+            s_pan = 0;
             portEXIT_CRITICAL(&s_lock);
             sent_buttons = 0;
         }

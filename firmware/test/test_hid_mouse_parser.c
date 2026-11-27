@@ -45,11 +45,12 @@ static void test_simple_mouse(void)
     assert(layout.x.bit_offset == 8 && layout.x.bits == 8);
     assert(layout.y.bit_offset == 16 && layout.y.bits == 8);
     assert(layout.wheel.bit_offset == 24 && layout.wheel.bits == 8);
+    assert(layout.pan.bits == 0); /* 가로 스크롤이 없는 마우스 */
 
     hid_mouse_event_t ev;
     const uint8_t report[] = {0x05, 0x0A, 0xFB, 0xFF}; /* 왼쪽+가운데, dx=10, dy=-5, 휠=-1 */
     assert(hid_mouse_decode(&layout, report, sizeof(report), &ev));
-    assert(ev.buttons == 0x05 && ev.dx == 10 && ev.dy == -5 && ev.wheel == -1);
+    assert(ev.buttons == 0x05 && ev.dx == 10 && ev.dy == -5 && ev.wheel == -1 && ev.pan == 0);
 
     /* 휠 바이트가 없는 짧은 리포트: X, Y는 읽고 휠은 0 */
     assert(hid_mouse_decode(&layout, report, 3, &ev));
@@ -68,12 +69,25 @@ static void test_unifying_mouse(void)
     assert(layout.x.bit_offset == 16 && layout.x.bits == 12);
     assert(layout.y.bit_offset == 28 && layout.y.bits == 12);
     assert(layout.wheel.bit_offset == 40 && layout.wheel.bits == 8);
+    assert(layout.pan.bit_offset == 48 && layout.pan.bits == 8); /* 가로 스크롤은 휠 바로 뒤 */
 
     hid_mouse_event_t ev;
-    /* ID 2, 버튼=오른쪽, X=+300(0x12C), Y=-2(0xFFE), 휠=+1, 가로 휠=0 */
+    /* ID 2, 버튼=오른쪽, X=+300(0x12C), Y=-2(0xFFE), 휠=+1, 가로 스크롤=0 */
     const uint8_t report[] = {0x02, 0x02, 0x00, 0x2C, 0xE1, 0xFF, 0x01, 0x00};
     assert(hid_mouse_decode(&layout, report, sizeof(report), &ev));
-    assert(ev.buttons == 0x02 && ev.dx == 300 && ev.dy == -2 && ev.wheel == 1);
+    assert(ev.buttons == 0x02 && ev.dx == 300 && ev.dy == -2 && ev.wheel == 1 && ev.pan == 0);
+
+    /* 가로 스크롤: 오른쪽 +2, 왼쪽 -3 */
+    const uint8_t pan_right[] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02};
+    assert(hid_mouse_decode(&layout, pan_right, sizeof(pan_right), &ev));
+    assert(ev.dx == 0 && ev.dy == 0 && ev.wheel == 0 && ev.pan == 2);
+    const uint8_t pan_left[] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFD};
+    assert(hid_mouse_decode(&layout, pan_left, sizeof(pan_left), &ev));
+    assert(ev.pan == -3);
+
+    /* 가로 스크롤 바이트가 빠진 짧은 리포트는 가로 스크롤 0으로 읽는다 */
+    assert(hid_mouse_decode(&layout, report, sizeof(report) - 1, &ev));
+    assert(ev.wheel == 1 && ev.pan == 0);
 
     /* 다른 리포트 ID(멀티미디어 키 등)는 마우스 리포트가 아니다 */
     const uint8_t other[] = {0x03, 0xE9, 0x00, 0x00, 0x00};

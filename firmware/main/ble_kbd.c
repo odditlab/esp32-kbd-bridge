@@ -25,7 +25,7 @@
 #define REPORT_ID_MOUSE 2
 
 /* 마우스 리포트: 버튼 1 + X 2 + Y 2 + 휠 1 바이트 */
-#define MOUSE_REPORT_LEN 6
+#define MOUSE_REPORT_LEN 7
 /* 리포트 맵에 선언한 버튼 5개만 보낸다 */
 #define MOUSE_BUTTON_MASK 0x1F
 
@@ -102,7 +102,7 @@ static const uint8_t s_report_map[] = {
     0x81, 0x00,        //   Input (Data,Array)     키 6개
     0xC0,              // End Collection
 
-    /* 마우스: 버튼 5개, X/Y 16비트 상대값, 휠 8비트 */
+    /* 마우스: 버튼 5개, X/Y 16비트 상대값, 휠 8비트, 가로 스크롤 8비트 */
     0x05, 0x01,        // Usage Page (Generic Desktop)
     0x09, 0x02,        // Usage (Mouse)
     0xA1, 0x01,        // Collection (Application)
@@ -134,6 +134,9 @@ static const uint8_t s_report_map[] = {
     0x75, 0x08,        //     Report Size (8)
     0x95, 0x01,        //     Report Count (1)
     0x81, 0x06,        //     Input (Data,Var,Rel)  휠
+    0x05, 0x0C,        //     Usage Page (Consumer)
+    0x0A, 0x38, 0x02,  //     Usage (AC Pan)
+    0x81, 0x06,        //     Input (Data,Var,Rel)  가로 스크롤 (크기와 범위는 휠과 같다)
     0xC0,              //   End Collection
     0xC0,              // End Collection
 };
@@ -575,7 +578,7 @@ esp_err_t ble_kbd_send_report(const uint8_t *report)
     return esp_hidd_dev_input_set(s_hid_dev, 0, REPORT_ID_KEYBOARD, buffer, sizeof(buffer));
 }
 
-esp_err_t ble_kbd_send_mouse(uint8_t buttons, int16_t dx, int16_t dy, int8_t wheel)
+esp_err_t ble_kbd_send_mouse(uint8_t buttons, int16_t dx, int16_t dy, int8_t wheel, int8_t pan)
 {
     if (!s_connected || !s_hid_dev) {
         return ESP_ERR_INVALID_STATE;
@@ -588,6 +591,7 @@ esp_err_t ble_kbd_send_mouse(uint8_t buttons, int16_t dx, int16_t dy, int8_t whe
         (uint8_t)(dx & 0xFF), (uint8_t)((uint16_t)dx >> 8),
         (uint8_t)(dy & 0xFF), (uint8_t)((uint16_t)dy >> 8),
         (uint8_t)wheel,
+        (uint8_t)pan,
     };
     return esp_hidd_dev_input_set(s_hid_dev, 0, REPORT_ID_MOUSE, buffer, sizeof(buffer));
 }
