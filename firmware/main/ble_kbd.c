@@ -193,7 +193,19 @@ static void start_advertising_locked(void)
     esp_err_t err = esp_hid_ble_gap_adv_start();
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "광고 시작 실패: %d", err);
+        return;
     }
+    /* 광고를 켜는 사이에 연결 이벤트가 처리됐으면 도로 끈다 */
+    if (s_conn_handle != BLE_HS_CONN_HANDLE_NONE) {
+        ble_gap_adv_stop();
+        return;
+    }
+    /* 어느 주소로 광고하는지 남긴다. 상대 기기가 연결하지 못할 때 주소부터 확인할 수 있다. */
+    uint8_t addr[6] = {0};
+    const bool is_random = esp_hid_gap_own_addr_type == BLE_OWN_ADDR_RANDOM;
+    ble_hs_id_copy_addr(is_random ? BLE_ADDR_RANDOM : BLE_ADDR_PUBLIC, addr, NULL);
+    ESP_LOGI(TAG, "광고 시작: 슬롯 %d, 주소 %02X:%02X:%02X:%02X:%02X:%02X (%s)", s_slot + 1, addr[5], addr[4], addr[3],
+             addr[2], addr[1], addr[0], is_random ? "고정 임의" : "공개");
 }
 
 /* 연결되어 있지 않고 광고도 꺼져 있으면 다시 광고를 시작한다 */
@@ -212,6 +224,8 @@ static void adv_check_timer_cb(void *arg)
     ensure_advertising();
 }
 
+void ble_hid_task_start_up(void);
+
 /* 연결 핸들을 추적한다. 슬롯 전환 때 현재 연결을 끊는 데 필요하다. */
 static int gap_listener_cb(struct ble_gap_event *event, void *arg)
 {
@@ -219,6 +233,34 @@ static int gap_listener_cb(struct ble_gap_event *event, void *arg)
     case BLE_GAP_EVENT_CONNECT:
         if (event->connect.status == 0) {
             s_conn_handle = event->connect.conn_handle;
+            /*
+             * 연결된 동안에는 광고하지 않는다. 상대 기기가 광고 직후 바로 연결하면, 이 이벤트가
+             * 오기 전의 틈에 start_advertising_locked()가 광고를 한 번 더 켤 수 있다.
+             */
+            if (ble_gap_adv_active()) {
+                ble_gap_adv_stop();
+            }
+            /*
+             * 상대 기기에 암호화(페어링)를 요청한다. 윈도우와 안드로이드는 HID 장치에 연결하면
+             * 스스로 페어링을 시작하지만, 맥은 그러지 않는다. 연결하고 알림까지 구독한 뒤
+             * 암호화 없이 그대로 머물러서, 입력을 보낼 수 없는 채로 남는다 (입력은 암호화된
+             * 연결에서만 보낸다). 이미 스스로 시작한 기기에서는 이 요청이 오류를 돌려주는데
+             * 문제가 되지 않는다.
+             *
+             * 이미 암호화된 연결에는 요청하지 않는다. 등록된 맥은 다시 연결할 때 이 이벤트가
+             * 오기도 전에 암호화를 마친다. 그 상태에서 요청하면 맥이 답하지 않아서 NimBLE가
+             * 30초 뒤 시간 초과로 끝낼 때까지 입력이 막힌다. 암호화 이벤트는 연결 핸들을
+             * 알기 전에 지나갔으므로, 입력 전송도 여기서 켠다.
+             */
+            struct ble_gap_conn_desc desc;
+            if (ble_gap_conn_find(s_conn_handle, &desc) == 0 && desc.sec_state.encrypted) {
+                ble_hid_task_start_up();
+                break;
+            }
+            const int rc = ble_gap_security_initiate(event->connect.conn_handle);
+            if (rc != 0 && rc != BLE_HS_EALREADY) {
+                ESP_LOGW(TAG, "페어링 요청 실패: %d", rc);
+            }
         }
         break;
     case BLE_GAP_EVENT_DISCONNECT:
@@ -367,6 +409,10 @@ static void hidd_event_callback(void *handler_args, esp_event_base_t base, int32
  */
 void ble_hid_task_start_up(void)
 {
+    /* 연결 이벤트보다 먼저 온 암호화 이벤트다. 연결 이벤트(gap_listener_cb)가 이어서 처리한다. */
+    if (s_conn_handle == BLE_HS_CONN_HANDLE_NONE) {
+        return;
+    }
     /* 암호화가 실패했을 때도 불리므로, 실제로 암호화된 연결인지 확인한다 */
     struct ble_gap_conn_desc desc;
     if (ble_gap_conn_find(s_conn_handle, &desc) != 0 || !desc.sec_state.encrypted) {
