@@ -35,6 +35,8 @@ $ErrorActionPreference = 'Stop'
 
 $CurrentTimeServiceUuid = [Guid]'00001805-0000-1000-8000-00805f9b34fb'
 $CurrentTimeUuid = [Guid]'00002a2b-0000-1000-8000-00805f9b34fb'
+# Shown at the start of every run, so a log tells which version of the script produced it.
+$ScriptVersion = '3 (2026-11-28)'
 $AsyncTimeoutMs = 15000
 $MaxAttempts = 3
 $RetryDelaySeconds = 2
@@ -115,13 +117,26 @@ function Close-Quietly($Object) {
     }
 }
 
+# Finds the time service. Windows remembers a paired device's services, so ask its memory
+# (Cached) first: that needs no radio traffic. Only if the service is not there, ask the device
+# itself (Uncached), which is needed once after a firmware update added the service.
+# Asking the device can fail with 0x80070016 even when everything is fine (issue #16).
+function Find-TimeService($Device) {
+    $resultType = [Windows.Devices.Bluetooth.GenericAttributeProfile.GattDeviceServicesResult]
+    $script:Step = 'finding the time service (cached)'
+    $result = Wait-Async ($Device.GetGattServicesForUuidAsync($CurrentTimeServiceUuid, [Windows.Devices.Bluetooth.BluetoothCacheMode]::Cached)) $resultType
+    if ($result.Status -eq 'Success' -and $result.Services.Count -gt 0) {
+        return $result
+    }
+    $script:Step = 'finding the time service (uncached)'
+    return Wait-Async ($Device.GetGattServicesForUuidAsync($CurrentTimeServiceUuid, [Windows.Devices.Bluetooth.BluetoothCacheMode]::Uncached)) $resultType
+}
+
 # Returns $true if the time was written to this device.
 function Send-Time($Device) {
-    $uncached = [Windows.Devices.Bluetooth.BluetoothCacheMode]::Uncached
+    $cached = [Windows.Devices.Bluetooth.BluetoothCacheMode]::Cached
 
-    $script:Step = 'finding the time service'
-    $servicesResult = Wait-Async ($Device.GetGattServicesForUuidAsync($CurrentTimeServiceUuid, $uncached)) `
-        ([Windows.Devices.Bluetooth.GenericAttributeProfile.GattDeviceServicesResult])
+    $servicesResult = Find-TimeService $Device
     if ($servicesResult.Status -ne 'Success' -or $servicesResult.Services.Count -eq 0) {
         Write-Warning "No Current Time Service on '$($Device.Name)' (status: $($servicesResult.Status)). The firmware may be too old, or the device may need to be removed and paired again."
         return $false
@@ -130,7 +145,7 @@ function Send-Time($Device) {
 
     try {
         $script:Step = 'finding the time characteristic'
-        $characteristicsResult = Wait-Async ($service.GetCharacteristicsForUuidAsync($CurrentTimeUuid, $uncached)) `
+        $characteristicsResult = Wait-Async ($service.GetCharacteristicsForUuidAsync($CurrentTimeUuid, $cached)) `
             ([Windows.Devices.Bluetooth.GenericAttributeProfile.GattCharacteristicsResult])
         if ($characteristicsResult.Status -ne 'Success' -or $characteristicsResult.Characteristics.Count -eq 0) {
             Write-Warning "No Current Time characteristic on '$($Device.Name)' (status: $($characteristicsResult.Status))."
@@ -158,6 +173,8 @@ function Send-Time($Device) {
     }
 }
 
+Write-Info "Sync-KbdBridgeTime.ps1 version $ScriptVersion"
+
 $selector = [Windows.Devices.Bluetooth.BluetoothLEDevice]::GetDeviceSelectorFromPairingState($true)
 $paired = Wait-Async ([Windows.Devices.Enumeration.DeviceInformation]::FindAllAsync($selector)) `
     ([Windows.Devices.Enumeration.DeviceInformationCollection])
@@ -180,6 +197,7 @@ foreach ($info in $paired) {
             continue
         }
         $found++
+        Write-Info ("Found '{0}', address {1:X12}, connected" -f $device.Name, $device.BluetoothAddress)
         # A Bluetooth error or timeout on one device must not stop the others, and must end in
         # exit code 3 rather than a raw PowerShell error. Bluetooth calls fail now and then right
         # after the device connects, so try a few times before giving up.
