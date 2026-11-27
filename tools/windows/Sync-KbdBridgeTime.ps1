@@ -55,7 +55,6 @@ Add-Type -AssemblyName System.Runtime.WindowsRuntime
 [void][Windows.Devices.Bluetooth.BluetoothLEDevice, Windows.Devices.Bluetooth, ContentType = WindowsRuntime]
 [void][Windows.Devices.Bluetooth.BluetoothCacheMode, Windows.Devices.Bluetooth, ContentType = WindowsRuntime]
 [void][Windows.Devices.Bluetooth.GenericAttributeProfile.GattCharacteristic, Windows.Devices.Bluetooth, ContentType = WindowsRuntime]
-[void][Windows.Storage.Streams.DataWriter, Windows.Storage.Streams, ContentType = WindowsRuntime]
 
 # Windows Runtime calls are asynchronous. This turns one into a blocking call.
 $AsTaskMethod = [System.WindowsRuntimeSystemExtensions].GetMethods() |
@@ -89,6 +88,17 @@ function Get-CurrentTimeBytes {
     )
 }
 
+# Releases a Bluetooth object. Failing to release must never fail the script: on some systems
+# Dispose() on a Windows Runtime object throws ("must not be a Windows Runtime type"), and the
+# objects are released anyway when the script ends.
+function Close-Quietly($Object) {
+    try {
+        $Object.Dispose()
+    }
+    catch {
+    }
+}
+
 # Returns $true if the time was written to this device.
 function Send-Time($Device) {
     $uncached = [Windows.Devices.Bluetooth.BluetoothCacheMode]::Uncached
@@ -110,19 +120,22 @@ function Send-Time($Device) {
         }
 
         # Build the value as late as possible so the seconds are fresh.
-        $writer = [Windows.Storage.Streams.DataWriter]::new()
         # The cast is needed: PowerShell unrolls the function's array into object[].
-        $writer.WriteBytes([byte[]](Get-CurrentTimeBytes))
-        $writeResult = Wait-Async ($characteristicsResult.Characteristics[0].WriteValueWithResultAsync($writer.DetachBuffer())) `
-            ([Windows.Devices.Bluetooth.GenericAttributeProfile.GattWriteResult])
-        if ($writeResult.Status -ne 'Success') {
-            Write-Warning "Writing the time to '$($Device.Name)' failed (status: $($writeResult.Status))."
+        [byte[]]$bytes = Get-CurrentTimeBytes
+        # AsBuffer gives a .NET object that PowerShell can pass as an IBuffer. The buffer that
+        # DataWriter.DetachBuffer() returns is a raw COM object, and PowerShell then fails to
+        # find the method ("no overload for argument count 1").
+        $buffer = [System.Runtime.InteropServices.WindowsRuntime.WindowsRuntimeBufferExtensions]::AsBuffer($bytes)
+        $status = Wait-Async ($characteristicsResult.Characteristics[0].WriteValueAsync($buffer)) `
+            ([Windows.Devices.Bluetooth.GenericAttributeProfile.GattCommunicationStatus])
+        if ($status -ne 'Success') {
+            Write-Warning "Writing the time to '$($Device.Name)' failed (status: $status)."
             return $false
         }
         return $true
     }
     finally {
-        $service.Dispose()
+        Close-Quietly $service
     }
 }
 
@@ -161,7 +174,7 @@ foreach ($info in $paired) {
         }
     }
     finally {
-        $device.Dispose()
+        Close-Quietly $device
     }
 }
 
