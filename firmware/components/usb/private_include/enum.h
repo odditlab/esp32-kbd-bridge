@@ -172,6 +172,14 @@ esp_err_t enum_cancel(unsigned int uid);
  */
 esp_err_t enum_process(void);
 
+/**
+ * @brief esp32-kbd-bridge patch: true only while a device rejected by the enumeration filter is being cancelled
+ *
+ * Read by the External Port Driver (same task, synchronously) to tell a deliberate rejection
+ * from an enumeration failure, which it retries.
+ */
+extern bool enum_cancel_is_filter_reject;
+
 #ifdef __cplusplus
 }
 #endif

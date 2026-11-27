@@ -16,6 +16,7 @@
 #include "usb/usb_types_ch11.h"
 #include "usbh.h"
 #include "ext_port.h"
+#include "enum.h" /* esp32-kbd-bridge patch: enum_cancel_is_filter_reject */
 #include "usb/usb_helpers.h"
 
 // Amount of attempts to reset the port with a device in case of a failure
@@ -24,6 +25,14 @@
 #else
 #define EXT_PORT_RESET_ATTEMPTS     1
 #endif
+
+/*
+ * esp32-kbd-bridge patch: how many times a port is reset again after the enumeration of its device
+ * failed (for example a transfer error while reading the device descriptor right after power-up).
+ * The original code leaves such a port disabled until the device is unplugged and plugged back in.
+ */
+#define EXT_PORT_ENUM_RETRIES       3
+
 // Delay in ms after sending the SetFeature() class specific request
 #define EXT_PORT_RESET_RECOVERY_DELAY_MS       CONFIG_USB_HOST_EXT_PORT_RESET_RECOVERY_DELAY_MS
 #define EXT_PORT_POWER_ON_CUSTOM_DELAY         CONFIG_USB_HOST_EXT_PORT_CUSTOM_POWER_ON_DELAY_ENABLE
@@ -63,7 +72,8 @@ struct ext_port_s {
             uint32_t has_enum_device: 1;    /**< Port has an enumerated device */
             uint32_t waiting_recycle: 1;    /**< Port is waiting to be recycled */
             uint32_t waiting_free: 1;       /**< Port is waiting to be freed */
-            uint32_t reserved25: 25;        /**< Reserved */
+            uint32_t no_enum_retry: 1;      /**< esp32-kbd-bridge patch: device was rejected on purpose, do not retry */
+            uint32_t reserved24: 24;        /**< Reserved */
         };
         uint32_t val;                       /**< Ports' flags value */
     } flags;                                /**< Ports' flags */
@@ -72,6 +82,7 @@ struct ext_port_s {
     usb_port_status_t status;               /**< Ports' status data */
     port_dev_state_t dev_state;             /**< Ports' device state */
     uint8_t dev_reset_attempts;             /**< Ports' device reset failure */
+    uint8_t enum_retries;                   /**< esp32-kbd-bridge patch: enumeration retries used for the current device */
 
     struct {
         // Ports' parent info for optimisation and better debug output
@@ -630,6 +641,9 @@ static void handle_port_connection(ext_port_t *ext_port)
             } else {
                 // New device connected, flush reset attempts
                 ext_port->dev_reset_attempts = 0;
+                // esp32-kbd-bridge patch: a new device gets a fresh set of enumeration retries
+                ext_port->enum_retries = 0;
+                ext_port->flags.no_enum_retry = 0;
                 ext_port->state = USB_PORT_STATE_RESETTING;
                 // New device has not been enumerated yet, reset the flag
                 ext_port->flags.has_enum_device = 0;
@@ -748,6 +762,26 @@ static void handle_port_state(ext_port_t *ext_port)
                 // Port was disabled before enumeration, so the USBH device object was not created.
                 // Clean the recycle flag and complete port handling with device attached.
                 ext_port->flags.waiting_recycle = 0;
+            } else if (!ext_port->flags.has_enum_device &&
+                       !ext_port->flags.no_enum_retry &&
+                       ext_port->dev_state == PORT_DEV_NOT_PRESENT &&
+                       ext_port->enum_retries < EXT_PORT_ENUM_RETRIES) {
+                /*
+                 * esp32-kbd-bridge patch: the device is still attached, but its enumeration failed and
+                 * the port was disabled. The failed device object has already been recycled
+                 * (waiting_recycle is clear), so reset the port again; once the reset is done the
+                 * ENABLED state reports the device as connected and enumeration starts over.
+                 */
+                ext_port->enum_retries++;
+                ESP_LOGW(EXT_PORT_TAG, "[%d:%d] Enumeration failed, retrying (%d/%d)",
+                         ext_port->constant.parent_dev_addr,
+                         ext_port->constant.port_num,
+                         ext_port->enum_retries,
+                         EXT_PORT_ENUM_RETRIES);
+                ext_port->dev_reset_attempts = 1;
+                port_set_feature(ext_port, USB_FEATURE_PORT_RESET);
+                new_state = USB_PORT_STATE_RESETTING;
+                need_handling = true;
             }
         }
         break;
@@ -1113,6 +1147,7 @@ static esp_err_t port_active(void *port_hdl)
              ext_port->constant.port_num);
 
     ext_port->flags.has_enum_device = 1;
+    ext_port->enum_retries = 0; // esp32-kbd-bridge patch
 
     return handle_complete(ext_port);
 }
@@ -1140,6 +1175,9 @@ static esp_err_t port_disable(void *port_hdl)
              ext_port->constant.port_num);
 
     EXT_PORT_CHECK(ext_port->state == USB_PORT_STATE_ENABLED, ESP_ERR_INVALID_STATE);
+
+    // esp32-kbd-bridge patch: a device the application rejected must stay disabled
+    ext_port->flags.no_enum_retry = enum_cancel_is_filter_reject ? 1 : 0;
 
     port_set_actions(ext_port, PORT_ACTION_DISABLE);
     return ESP_OK;
