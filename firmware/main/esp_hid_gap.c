@@ -772,7 +772,11 @@ esp_err_t esp_hid_ble_gap_adv_init(uint16_t appearance, const char *device_name)
     fields.flags = BLE_HS_ADV_F_DISC_GEN |
                    BLE_HS_ADV_F_BREDR_UNSUP;
 
-    fields.appearance = ESP_HID_APPEARANCE_GENERIC;
+    /*
+     * esp32-kbd-bridge: the example always advertised "generic HID" and ignored the argument.
+     * macOS then lists the device with a mouse icon. Advertise the appearance we were given.
+     */
+    fields.appearance = appearance;
     fields.appearance_is_present = 1;
 
     /* Indicate that the TX power level field should be included; have the
@@ -865,12 +869,11 @@ nimble_hid_gap_event(struct ble_gap_event *event, void *arg)
         return 0;
 
     case BLE_GAP_EVENT_NOTIFY_TX:
-        MODLOG_DFLT(INFO, "notify_tx event; conn_handle=%d attr_handle=%d "
-                "status=%d is_indication=%d",
-                event->notify_tx.conn_handle,
-                event->notify_tx.attr_handle,
-                event->notify_tx.status,
-                event->notify_tx.indication);
+        /*
+         * esp32-kbd-bridge: the example logged every notification here. That is one line per
+         * key or mouse report, up to 100 lines a second while the mouse moves, and the log
+         * output blocks the Bluetooth host task. Say nothing.
+         */
         return 0;
 
     case BLE_GAP_EVENT_REPEAT_PAIRING:
