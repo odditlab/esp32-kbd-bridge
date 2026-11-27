@@ -261,6 +261,7 @@ static void notify_leds(uint8_t leds)
 static uint16_t s_leds_handle = LEDS_HANDLE_UNKNOWN;
 /* 마지막으로 키보드에 알린 표시등 상태 */
 static uint8_t s_leds_last;
+#define LED_CAPS_LOCK 0x02
 
 /* 출력 리포트 특성의 값을 읽는다. 1바이트를 읽었으면 true. */
 static bool read_leds(uint8_t *leds)
@@ -571,6 +572,22 @@ esp_err_t ble_kbd_forget_all(void)
     start_advertising_locked();
     xSemaphoreGive(s_adv_mutex);
     return err;
+}
+
+bool ble_kbd_caps_lock_on(void)
+{
+    return s_connected && (s_leds_last & LED_CAPS_LOCK) != 0;
+}
+
+uint32_t ble_kbd_conn_interval_ms(void)
+{
+    struct ble_gap_conn_desc desc;
+    const uint16_t handle = s_conn_handle;
+    if (handle == BLE_HS_CONN_HANDLE_NONE || ble_gap_conn_find(handle, &desc) != 0) {
+        return 0;
+    }
+    /* 간격의 단위는 1.25ms다. 올림한다. */
+    return ((uint32_t)desc.conn_itvl * 5 + 3) / 4;
 }
 
 esp_err_t ble_kbd_send_report(const uint8_t *report)
