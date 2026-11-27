@@ -1,6 +1,8 @@
 #include "ui.h"
 
 #include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 #include "esp_lvgl_port.h"
 #include "lvgl.h"
 
@@ -11,6 +13,22 @@
 
 #define REFRESH_PERIOD_MS 200
 #define BLINK_PERIOD_TICKS 4
+
+/*
+ * 터치도 상태 변화도 없이 지난 시간에 따른 백라이트 밝기.
+ * 하우징 안에서는 보드 LED가 보이지 않아 화면이 상태 표시를 겸하므로 오래 켜 둔다.
+ */
+typedef struct {
+    uint32_t idle_seconds;
+    int brightness;
+} dim_step_t;
+
+static const dim_step_t DIM_STEPS[] = {
+    {4u * 60 * 60, 0},  /* 4시간 뒤: 끔 */
+    {1u * 60 * 60, 10}, /* 1시간 뒤: 10% */
+    {30u, 50},          /* 30초 뒤: 50% */
+};
+#define BRIGHTNESS_ACTIVE 100
 
 #define MARGIN 16
 #define TITLE_HEIGHT 44
@@ -57,6 +75,16 @@ static void show_state(int slot, bool connected)
                           connected ? "connected" : "waiting for pairing or reconnect");
 }
 
+static int brightness_for_idle(uint32_t idle_seconds)
+{
+    for (size_t i = 0; i < sizeof(DIM_STEPS) / sizeof(DIM_STEPS[0]); i++) {
+        if (idle_seconds >= DIM_STEPS[i].idle_seconds) {
+            return DIM_STEPS[i].brightness;
+        }
+    }
+    return BRIGHTNESS_ACTIVE;
+}
+
 static void on_refresh(lv_timer_t *timer)
 {
     static uint32_t tick;
@@ -65,9 +93,13 @@ static void on_refresh(lv_timer_t *timer)
 
     if (slot != s_shown_slot || (int)connected != s_shown_connected) {
         show_state(slot, connected);
+        /* 슬롯이나 연결 상태가 바뀌면 화면을 다시 밝혀 보여 준다 (BOOT 버튼으로 바꾼 경우 포함) */
+        display_note_activity();
         s_shown_slot = slot;
         s_shown_connected = connected;
     }
+
+    display_set_brightness(brightness_for_idle(display_idle_seconds()));
 
     /* 연결을 기다리는 동안에는 선택된 버튼을 깜빡인다 (LED와 같은 동작) */
     tick++;
