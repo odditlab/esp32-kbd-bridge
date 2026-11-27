@@ -10,6 +10,7 @@
 #include "datetime.h"
 #include "display.h"
 #include "slot_config.h"
+#include "ui_help.h"
 #include "ui_theme.h"
 #include "ui_time.h"
 #include "ui_widgets.h"
@@ -468,11 +469,18 @@ static void create_type_row(lv_obj_t *parent, int slot, int y)
     show_selected_type(slot);
 }
 
+static void on_settings_help(lv_event_t *event)
+{
+    ui_help_show("Device settings help", UI_HELP_URL_DEVICES);
+}
+
 static void create_settings_screen(void)
 {
     s_settings_screen = ui_screen_create();
     ui_header_button_create(s_settings_screen, UI_MARGIN, LV_SYMBOL_LEFT " Back", on_close_settings);
     ui_header_title_create(s_settings_screen, UI_MARGIN + UI_HEADER_BUTTON_WIDTH + 16, "Device type per slot");
+    ui_header_button_create(s_settings_screen, DISPLAY_WIDTH - UI_MARGIN - UI_HEADER_BUTTON_WIDTH, "Help",
+                            on_settings_help);
 
     for (int i = 0; i < BLE_KBD_SLOT_COUNT; i++) {
         create_type_row(s_settings_screen, i, UI_HEADER_HEIGHT + 4 + i * (SETTINGS_ROW_HEIGHT + SETTINGS_ROW_GAP));
@@ -508,6 +516,7 @@ esp_err_t ui_start(ui_slot_request_cb_t on_slot_request)
     create_main_screen();
     create_settings_screen();
     s_time_screen = ui_time_screen_create(show_main_screen);
+    ui_help_create();
     lv_timer_create(on_refresh, REFRESH_PERIOD_MS, NULL);
     lvgl_port_unlock();
     return ESP_OK;

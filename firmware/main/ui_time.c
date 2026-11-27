@@ -5,6 +5,7 @@
 
 #include "datetime.h"
 #include "display.h"
+#include "ui_help.h"
 #include "ui_theme.h"
 #include "wallclock.h"
 
@@ -16,6 +17,7 @@
 #define ROLLER_VISIBLE_ROWS 3
 #define ROLLER_GAP 8
 #define CAPTION_Y 68
+#define HELP_BUTTON_GAP 8
 
 /* 롤러의 순서 */
 enum {
@@ -112,6 +114,12 @@ static void on_back(lv_event_t *event)
     close_screen();
 }
 
+/* 시간을 자동으로 맞추는 방법(윈도우용 스크립트)의 도움말 */
+static void on_help(lv_event_t *event)
+{
+    ui_help_show("Time sync help", UI_HELP_URL_TIME);
+}
+
 static void on_save(lv_event_t *event)
 {
     datetime_t picked = {
@@ -159,6 +167,8 @@ lv_obj_t *ui_time_screen_create(void (*on_close)(void))
     ui_header_button_create(screen, UI_MARGIN, LV_SYMBOL_LEFT " Back", on_back);
     ui_header_title_create(screen, UI_MARGIN + UI_HEADER_BUTTON_WIDTH + 16, "Set time");
     ui_header_button_create(screen, DISPLAY_WIDTH - UI_MARGIN - UI_HEADER_BUTTON_WIDTH, LV_SYMBOL_OK " Save", on_save);
+    ui_header_button_create(screen, DISPLAY_WIDTH - UI_MARGIN - 2 * UI_HEADER_BUTTON_WIDTH - HELP_BUTTON_GAP, "Help",
+                            on_help);
 
     build_number_options(s_year_options, sizeof(s_year_options), FIRST_YEAR, LAST_YEAR, 4);
     build_number_options(s_number_options, sizeof(s_number_options), 0, 59, 2);

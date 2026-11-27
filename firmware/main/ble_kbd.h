@@ -39,6 +39,15 @@ esp_err_t ble_kbd_switch_slot(int slot);
 /** 모든 슬롯의 페어링 정보를 지운다. 상대 기기에서도 등록을 지워야 다시 페어링할 수 있다. */
 esp_err_t ble_kbd_forget_all(void);
 
+/** 상대 기기의 Caps Lock이 켜져 있으면 true. 상대 기기가 알려 준 표시등 상태로 판단한다. */
+bool ble_kbd_caps_lock_on(void);
+
+/**
+ * 지금 연결의 통신 간격(ms). 상대 기기는 이 간격마다 한 번씩 데이터를 받아 간다.
+ * 연결돼 있지 않으면 0.
+ */
+uint32_t ble_kbd_conn_interval_ms(void);
+
 /**
  * 키보드 입력 리포트를 상대 기기로 보낸다.
  * 연결되어 있지 않으면 ESP_ERR_INVALID_STATE를 돌려준다.
