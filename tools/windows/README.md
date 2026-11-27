@@ -34,7 +34,7 @@
 | `No connected 'KBD Bridge' found.` | 등록된 `KBD Bridge`가 없거나 지금 연결돼 있지 않다 | 화면에서 이 PC의 슬롯을 선택해 연결한다 |
 | `No Current Time Service on ...` | 윈도우가 시간 서비스를 찾지 못했다 | 블루투스 설정에서 `KBD Bridge`를 제거하고 다시 연결한다. 그래도 안 되면 펌웨어가 예전 것이다 |
 | `Writing the time to ... failed` | 서비스는 찾았지만 쓰지 못했다 | 메시지의 status 값을 적어 둔다 |
-| `Sending the time to ... failed: ...` | 블루투스 요청이 오류를 내거나 15초 안에 끝나지 않았다 | 메시지를 적어 둔다 |
+| `Attempt N of 3 for ... failed while ...: ...` | 블루투스 요청이 오류를 냈거나 15초 안에 끝나지 않았다. `while` 뒤가 실패한 단계, 그 뒤가 실제 오류와 오류 코드다. 세 번까지 다시 시도한다 | 세 번 모두 실패하면 메시지 전체를 적어 둔다. 윈도우의 블루투스 설정에서 `KBD Bridge`를 끊었다 다시 연결하면 풀리는지 본다 |
 | `Run this script with Windows PowerShell 5.1` | PowerShell 7로 실행했다 | `powershell.exe`로 실행한다 |
 
 ## 자동으로 실행하기

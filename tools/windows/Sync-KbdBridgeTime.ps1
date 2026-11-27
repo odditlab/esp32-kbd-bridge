@@ -36,6 +36,8 @@ $ErrorActionPreference = 'Stop'
 $CurrentTimeServiceUuid = [Guid]'00001805-0000-1000-8000-00805f9b34fb'
 $CurrentTimeUuid = [Guid]'00002a2b-0000-1000-8000-00805f9b34fb'
 $AsyncTimeoutMs = 15000
+$MaxAttempts = 3
+$RetryDelaySeconds = 2
 
 function Write-Info([string]$Message) {
     if (-not $Quiet) {
@@ -73,6 +75,20 @@ function Wait-Async($Operation, [Type]$ResultType) {
     return $task.Result
 }
 
+# Which Bluetooth step is running. Shown when a step fails, so the message says where.
+$script:Step = 'starting'
+
+# Describes an error by its innermost cause. A failed Bluetooth call reaches PowerShell wrapped
+# twice (MethodInvocationException, then AggregateException: "One or more errors occurred"),
+# which hides the real message and error code.
+function Get-ErrorText($ErrorRecord) {
+    $exception = $ErrorRecord.Exception
+    while ($null -ne $exception.InnerException) {
+        $exception = $exception.InnerException
+    }
+    return '{0} (0x{1:X8}, {2})' -f $exception.Message, $exception.HResult, $exception.GetType().Name
+}
+
 # Current Time value: year (2 bytes, little endian), month, day, hour, minute, second,
 # day of week (1 = Monday ... 7 = Sunday), fractions of a second, adjust reason.
 function Get-CurrentTimeBytes {
@@ -103,6 +119,7 @@ function Close-Quietly($Object) {
 function Send-Time($Device) {
     $uncached = [Windows.Devices.Bluetooth.BluetoothCacheMode]::Uncached
 
+    $script:Step = 'finding the time service'
     $servicesResult = Wait-Async ($Device.GetGattServicesForUuidAsync($CurrentTimeServiceUuid, $uncached)) `
         ([Windows.Devices.Bluetooth.GenericAttributeProfile.GattDeviceServicesResult])
     if ($servicesResult.Status -ne 'Success' -or $servicesResult.Services.Count -eq 0) {
@@ -112,6 +129,7 @@ function Send-Time($Device) {
     $service = $servicesResult.Services[0]
 
     try {
+        $script:Step = 'finding the time characteristic'
         $characteristicsResult = Wait-Async ($service.GetCharacteristicsForUuidAsync($CurrentTimeUuid, $uncached)) `
             ([Windows.Devices.Bluetooth.GenericAttributeProfile.GattCharacteristicsResult])
         if ($characteristicsResult.Status -ne 'Success' -or $characteristicsResult.Characteristics.Count -eq 0) {
@@ -126,6 +144,7 @@ function Send-Time($Device) {
         # DataWriter.DetachBuffer() returns is a raw COM object, and PowerShell then fails to
         # find the method ("no overload for argument count 1").
         $buffer = [System.Runtime.InteropServices.WindowsRuntime.WindowsRuntimeBufferExtensions]::AsBuffer($bytes)
+        $script:Step = 'writing the time'
         $status = Wait-Async ($characteristicsResult.Characteristics[0].WriteValueAsync($buffer)) `
             ([Windows.Devices.Bluetooth.GenericAttributeProfile.GattCommunicationStatus])
         if ($status -ne 'Success') {
@@ -162,15 +181,22 @@ foreach ($info in $paired) {
         }
         $found++
         # A Bluetooth error or timeout on one device must not stop the others, and must end in
-        # exit code 3 rather than a raw PowerShell error.
-        try {
-            if (Send-Time $device) {
-                $sent++
-                Write-Info "Time sent to '$($device.Name)': $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
+        # exit code 3 rather than a raw PowerShell error. Bluetooth calls fail now and then right
+        # after the device connects, so try a few times before giving up.
+        for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
+            try {
+                if (Send-Time $device) {
+                    $sent++
+                    Write-Info "Time sent to '$($device.Name)': $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
+                }
+                break
             }
-        }
-        catch {
-            Write-Warning "Sending the time to '$($device.Name)' failed: $($_.Exception.Message)"
+            catch {
+                Write-Warning "Attempt $attempt of $MaxAttempts for '$($device.Name)' failed while $($script:Step): $(Get-ErrorText $_)"
+                if ($attempt -lt $MaxAttempts) {
+                    Start-Sleep -Seconds $RetryDelaySeconds
+                }
+            }
         }
     }
     finally {
