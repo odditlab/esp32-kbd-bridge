@@ -27,11 +27,11 @@ int main(void)
     expect(DEVICE_TYPE_ANDROID, right_alt, right_alt, false);
     expect(DEVICE_TYPE_ANDROID, lang1, lang1, false);
 
-    /* 맥과 아이패드는 한/영(오른쪽 Alt 또는 LANG1)을 Ctrl+Space로 바꾼다 */
+    /* 맥과 iOS는 한/영(오른쪽 Alt 또는 LANG1)을 Ctrl+Space로 바꾼다 */
     expect(DEVICE_TYPE_MAC, right_alt, ctrl_space, true);
     expect(DEVICE_TYPE_MAC, lang1, ctrl_space, true);
-    expect(DEVICE_TYPE_IPAD, right_alt, ctrl_space, true);
-    expect(DEVICE_TYPE_IPAD, lang1, ctrl_space, true);
+    expect(DEVICE_TYPE_IOS, right_alt, ctrl_space, true);
+    expect(DEVICE_TYPE_IOS, lang1, ctrl_space, true);
 
     /* 다른 키는 건드리지 않는다 */
     expect(DEVICE_TYPE_MAC, idle, idle, false);

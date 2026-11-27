@@ -7,8 +7,13 @@
 #include "lvgl.h"
 
 #include "ble_kbd.h"
+#include "datetime.h"
 #include "display.h"
 #include "slot_config.h"
+#include "ui_theme.h"
+#include "ui_time.h"
+#include "ui_widgets.h"
+#include "wallclock.h"
 
 /* 화면에 쓰는 글자는 영문이다. LVGL 기본 글꼴에 한글이 없다. */
 
@@ -31,58 +36,111 @@ static const dim_step_t DIM_STEPS[] = {
 };
 #define BRIGHTNESS_ACTIVE 100
 
-#define MARGIN 16
-#define TITLE_HEIGHT 56
-/* 위쪽 줄의 버튼(설정, 뒤로). 손가락으로 누를 수 있게 9mm 이상으로 잡고, 반응 영역은 더 넓힌다. */
-#define HEADER_BUTTON_WIDTH 96
-#define HEADER_BUTTON_HEIGHT 46
-#define HEADER_BUTTON_Y 5
-#define HEADER_BUTTON_EXTRA_TOUCH 10
-#define STATUS_HEIGHT 40
-#define BUTTON_GAP 12
-#define BUTTON_RADIUS 14
+/* ---------- 메인 화면의 배치 ---------- */
 
-/* 설정 화면의 배치 */
-#define SETTINGS_FIRST_ROW_Y 64
+/* 시계: 위쪽 절반. 맨 위에 날짜, 그 아래에 숫자 네 자리와 쌍점 */
+#define CLOCK_X 14
+#define CLOCK_Y 44
+#define DIGIT_WIDTH 74
+#define DIGIT_HEIGHT 100
+#define DIGIT_THICKNESS 12
+#define DIGIT_GAP 20
+#define COLON_WIDTH 20
+#define COLON_DOT 12
+#define CLOCK_DIGITS 4
+#define DATE_Y 10
+/* 시계를 눌러 시간 맞추기로 들어가는 영역 */
+#define CLOCK_TOUCH_WIDTH 412
+#define CLOCK_TOUCH_HEIGHT 156
+
+#define SETTINGS_BUTTON_WIDTH (UI_HEADER_BUTTON_WIDTH / 2)
+#define AMPM_BOX_HEIGHT 32
+/* 설정 버튼과 AM/PM 상자의 오른쪽 여백. 설정 버튼의 위쪽 여백(UI_HEADER_BUTTON_Y)과 같게 둔다. */
+#define CORNER_MARGIN UI_HEADER_BUTTON_Y
+#define AMPM_BOX_RADIUS 8
+
+/* 슬롯: 아래쪽 절반 */
+#define SLOT_Y 168
+#define SLOT_HEIGHT 140
+#define SLOT_GAP 12
+#define SLOT_BORDER_WIDTH 3
+#define SLOT_ICON_Y 12
+#define SLOT_NAME_Y 82
+#define SLOT_STATE_Y 110
+
+/* ---------- 설정 화면의 배치 ---------- */
 #define SETTINGS_ROW_HEIGHT 72
 #define SETTINGS_ROW_GAP 10
 #define SETTINGS_SELECTOR_X 64
-
-#define COLOR_BACKGROUND 0x101418
-#define COLOR_TEXT 0xE8ECF0
-#define COLOR_TEXT_DIM 0x8894A0
-#define COLOR_SLOT_IDLE 0x2A323C
-
-/* 보드 LED와 같은 색: 슬롯 1 파랑, 2 초록, 3 보라 */
-static const uint32_t SLOT_COLORS[BLE_KBD_SLOT_COUNT] = {0x2F6BFF, 0x22B455, 0xA44BE0};
+#define SETTINGS_BUTTON_GAP 8
+/* 종류 버튼 안의 아이콘 크기 (메인 화면 아이콘의 %) */
+#define SETTINGS_ICON_SCALE 60
 
 static ui_slot_request_cb_t s_on_slot_request;
-static lv_obj_t *s_buttons[BLE_KBD_SLOT_COUNT];
-static lv_obj_t *s_state_labels[BLE_KBD_SLOT_COUNT];
-static lv_obj_t *s_type_labels[BLE_KBD_SLOT_COUNT];
-static lv_obj_t *s_status_label;
+
 static lv_obj_t *s_main_screen;
 static lv_obj_t *s_settings_screen;
+static lv_obj_t *s_time_screen;
 
+/* 시계 */
+static ui_digit_t s_digits[CLOCK_DIGITS];
+static lv_obj_t *s_ampm_box;
+static lv_obj_t *s_ampm_label;
+static lv_obj_t *s_date_label;
+/* 마지막으로 그린 시각 (분 단위로 센 값). -1은 "시간 모름"을 그렸다는 뜻, -2는 아직 그리지 않음. */
+static int64_t s_shown_minute = -2;
+
+/* 슬롯 */
+static lv_obj_t *s_slots[BLE_KBD_SLOT_COUNT];
+static lv_obj_t *s_slot_icons[BLE_KBD_SLOT_COUNT];
+static lv_obj_t *s_slot_names[BLE_KBD_SLOT_COUNT];
+static lv_obj_t *s_slot_states[BLE_KBD_SLOT_COUNT];
 /* 마지막으로 그린 상태. 달라졌을 때만 다시 그린다. */
 static int s_shown_slot = -1;
 static int s_shown_connected = -1;
+static int s_shown_types[BLE_KBD_SLOT_COUNT] = {-1, -1, -1};
 
-static void on_button_clicked(lv_event_t *event)
+/* ---------- 여러 화면이 같이 쓰는 부품 (ui_theme.h) ---------- */
+
+lv_obj_t *ui_screen_create(void)
 {
-    const int slot = (int)(intptr_t)lv_event_get_user_data(event);
-    /* 같은 슬롯인지는 받는 쪽이 거른다. 전환 도중에 누른 것도 마지막 선택으로 남아야 한다. */
-    if (s_on_slot_request) {
-        s_on_slot_request(slot);
-    }
+    lv_obj_t *screen = lv_obj_create(NULL);
+    lv_obj_set_style_bg_color(screen, lv_color_hex(UI_COLOR_BACKGROUND), 0);
+    lv_obj_set_scrollable(screen, false);
+    return screen;
 }
 
-/* 슬롯 버튼 위에 그 슬롯의 기기 종류를 적는다 */
-static void show_types(void)
+lv_obj_t *ui_header_button_create(lv_obj_t *parent, int x, const char *text, lv_event_cb_t on_click)
 {
-    for (int i = 0; i < BLE_KBD_SLOT_COUNT; i++) {
-        lv_label_set_text(s_type_labels[i], device_type_name(slot_config_type(i)));
-    }
+    lv_obj_t *button = lv_button_create(parent);
+    lv_obj_set_pos(button, x, UI_HEADER_BUTTON_Y);
+    lv_obj_set_size(button, UI_HEADER_BUTTON_WIDTH, UI_HEADER_BUTTON_HEIGHT);
+    lv_obj_set_ext_click_area(button, UI_HEADER_BUTTON_EXTRA_TOUCH);
+    lv_obj_set_style_shadow_width(button, 0, 0);
+    lv_obj_set_style_bg_color(button, lv_color_hex(UI_COLOR_CONTROL), 0);
+    lv_obj_add_event_cb(button, on_click, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t *label = lv_label_create(button);
+    lv_label_set_text(label, text);
+    lv_obj_set_style_text_color(label, lv_color_hex(UI_COLOR_TEXT), 0);
+    lv_obj_center(label);
+    return button;
+}
+
+void ui_header_title_create(lv_obj_t *parent, int x, const char *text)
+{
+    lv_obj_t *title = lv_label_create(parent);
+    lv_label_set_text(title, text);
+    lv_obj_set_style_text_font(title, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_color(title, lv_color_hex(UI_COLOR_TEXT), 0);
+    lv_obj_set_pos(title, x, UI_MARGIN);
+}
+
+/* ---------- 화면 전환 ---------- */
+
+static void show_main_screen(void)
+{
+    lv_screen_load(s_main_screen);
 }
 
 static void on_open_settings(lv_event_t *event)
@@ -92,33 +150,218 @@ static void on_open_settings(lv_event_t *event)
 
 static void on_close_settings(lv_event_t *event)
 {
-    lv_screen_load(s_main_screen);
+    show_main_screen();
 }
 
-static void on_type_selected(lv_event_t *event)
+static void on_open_time(lv_event_t *event)
 {
-    lv_obj_t *selector = lv_event_get_target_obj(event);
-    const int slot = (int)(intptr_t)lv_event_get_user_data(event);
-    const uint32_t selected = lv_buttonmatrix_get_selected_button(selector);
-    if (selected >= DEVICE_TYPE_COUNT) {
+    ui_time_screen_prepare();
+    lv_screen_load(s_time_screen);
+}
+
+/* ---------- 시계 ---------- */
+
+static void show_clock(void)
+{
+    static const char *const WEEKDAYS[] = {"Sunday", "Monday", "Tuesday", "Wednesday",
+                                           "Thursday", "Friday", "Saturday"};
+    static const char *const MONTHS[] = {"January", "February", "March", "April", "May", "June",
+                                         "July", "August", "September", "October", "November", "December"};
+    datetime_t now;
+    if (!wallclock_get(&now)) {
+        if (s_shown_minute == -1) {
+            return;
+        }
+        for (int i = 0; i < CLOCK_DIGITS; i++) {
+            ui_digit_show(&s_digits[i], UI_DIGIT_DASH);
+        }
+        /* 시간을 모를 때는 AM/PM 상자를 숨긴다 */
+        lv_obj_set_hidden(s_ampm_box, true);
+        lv_label_set_text(s_date_label, "Tap here to set the time");
+        s_shown_minute = -1;
         return;
     }
-    slot_config_set_type(slot, (device_type_t)selected);
-    show_types();
+
+    const int64_t minute = datetime_to_seconds(&now) / 60;
+    if (minute == s_shown_minute) {
+        return;
+    }
+    int hour12;
+    bool pm;
+    datetime_to_12h(now.hour, &hour12, &pm);
+
+    /* 한 자리 시(1~9시)는 앞자리를 비운다 */
+    ui_digit_show(&s_digits[0], hour12 >= 10 ? hour12 / 10 : UI_DIGIT_BLANK);
+    ui_digit_show(&s_digits[1], hour12 % 10);
+    ui_digit_show(&s_digits[2], now.minute / 10);
+    ui_digit_show(&s_digits[3], now.minute % 10);
+    lv_label_set_text(s_ampm_label, pm ? "PM" : "AM");
+    lv_obj_set_hidden(s_ampm_box, false);
+    lv_label_set_text_fmt(s_date_label, "%s, %s %d %d", WEEKDAYS[now.weekday], MONTHS[now.month - 1], now.day,
+                          now.year);
+    s_shown_minute = minute;
 }
 
-static void show_state(int slot, bool connected)
+static void create_colon_dot(lv_obj_t *parent, int x, int y)
+{
+    lv_obj_t *dot = lv_obj_create(parent);
+    lv_obj_remove_style_all(dot);
+    lv_obj_set_clickable(dot, false);
+    lv_obj_set_pos(dot, x, y);
+    lv_obj_set_size(dot, COLON_DOT, COLON_DOT);
+    lv_obj_set_style_radius(dot, COLON_DOT / 2, 0);
+    lv_obj_set_style_bg_color(dot, lv_color_hex(UI_COLOR_TEXT), 0);
+    lv_obj_set_style_bg_opa(dot, LV_OPA_COVER, 0);
+}
+
+static void create_clock(lv_obj_t *screen)
+{
+    /* 시계 영역 전체가 시간 맞추기로 들어가는 버튼이다. 보이지는 않는다. */
+    lv_obj_t *touch_area = lv_obj_create(screen);
+    lv_obj_remove_style_all(touch_area);
+    lv_obj_set_scrollable(touch_area, false);
+    lv_obj_set_pos(touch_area, 0, 0);
+    lv_obj_set_size(touch_area, CLOCK_TOUCH_WIDTH, CLOCK_TOUCH_HEIGHT);
+    lv_obj_add_event_cb(touch_area, on_open_time, LV_EVENT_CLICKED, NULL);
+
+    /* 시 두 자리, 쌍점, 분 두 자리 */
+    int x = CLOCK_X;
+    for (int i = 0; i < CLOCK_DIGITS; i++) {
+        if (i == CLOCK_DIGITS / 2) {
+            const int dot_x = x + (COLON_WIDTH - COLON_DOT) / 2;
+            create_colon_dot(touch_area, dot_x, CLOCK_Y + DIGIT_HEIGHT / 3 - COLON_DOT / 2);
+            create_colon_dot(touch_area, dot_x, CLOCK_Y + DIGIT_HEIGHT * 2 / 3 - COLON_DOT / 2);
+            x += COLON_WIDTH + DIGIT_GAP;
+        }
+        ui_digit_create(touch_area, x, CLOCK_Y, DIGIT_WIDTH, DIGIT_HEIGHT, DIGIT_THICKNESS, UI_COLOR_TEXT,
+                        &s_digits[i]);
+        x += DIGIT_WIDTH + DIGIT_GAP;
+    }
+
+    /*
+     * AM/PM 표시. 설정 버튼과 같은 폭, 같은 색의 상자에 넣어 그 바로 아래에 둔다 (오른쪽 끝이 같은 선).
+     * 상자를 눌러도 시계를 누른 것처럼 시간 맞추기로 들어간다.
+     * 터치 영역이 아니라 화면에 직접 올린다. 터치 영역 안에 두면 영역의 끝에서 잘린다.
+     */
+    s_ampm_box = lv_obj_create(screen);
+    lv_obj_remove_style_all(s_ampm_box);
+    lv_obj_set_scrollable(s_ampm_box, false);
+    lv_obj_set_size(s_ampm_box, SETTINGS_BUTTON_WIDTH, AMPM_BOX_HEIGHT);
+    lv_obj_align(s_ampm_box, LV_ALIGN_TOP_RIGHT, -CORNER_MARGIN, CLOCK_Y + DIGIT_HEIGHT - AMPM_BOX_HEIGHT);
+    lv_obj_set_style_radius(s_ampm_box, AMPM_BOX_RADIUS, 0);
+    lv_obj_set_style_bg_color(s_ampm_box, lv_color_hex(UI_COLOR_CONTROL), 0);
+    lv_obj_set_style_bg_opa(s_ampm_box, LV_OPA_COVER, 0);
+    lv_obj_add_event_cb(s_ampm_box, on_open_time, LV_EVENT_CLICKED, NULL);
+
+    s_ampm_label = lv_label_create(s_ampm_box);
+    lv_label_set_text(s_ampm_label, "");
+    lv_obj_set_style_text_font(s_ampm_label, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_color(s_ampm_label, lv_color_hex(UI_COLOR_TEXT), 0);
+    lv_obj_center(s_ampm_label);
+
+    s_date_label = lv_label_create(touch_area);
+    lv_label_set_text(s_date_label, "");
+    lv_obj_set_style_text_font(s_date_label, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_color(s_date_label, lv_color_hex(UI_COLOR_TEXT), 0);
+    lv_obj_set_pos(s_date_label, CLOCK_X, DATE_Y);
+}
+
+/* ---------- 슬롯 ---------- */
+
+static void on_slot_clicked(lv_event_t *event)
+{
+    const int slot = (int)(intptr_t)lv_event_get_user_data(event);
+    /* 같은 슬롯인지는 받는 쪽이 거른다. 전환 도중에 누른 것도 마지막 선택으로 남아야 한다. */
+    if (s_on_slot_request) {
+        s_on_slot_request(slot);
+    }
+}
+
+/* 슬롯에 그릴 것: 등록된 기기가 없으면 SHOWN_EMPTY, 있으면 그 기기의 종류 */
+#define SHOWN_EMPTY (-2)
+
+static int shown_type(int slot)
+{
+    return slot_config_is_paired(slot) ? (int)slot_config_type(slot) : SHOWN_EMPTY;
+}
+
+/*
+ * 슬롯을 다시 그린다.
+ * 선택된 슬롯은 아이콘이 밝고 윤곽선이 있다. 연결되면 윤곽선이 계속 켜져 있고,
+ * 연결을 기다리는 동안에는 on_refresh()가 윤곽선을 깜빡인다.
+ */
+static void show_slots(int slot, bool connected)
 {
     for (int i = 0; i < BLE_KBD_SLOT_COUNT; i++) {
         const bool active = i == slot;
-        lv_obj_set_style_bg_color(s_buttons[i], lv_color_hex(active ? SLOT_COLORS[i] : COLOR_SLOT_IDLE), 0);
-        /* 깜빡이다 흐린 채로 남은 이전 버튼을 되돌린다 */
-        lv_obj_set_style_bg_opa(s_buttons[i], LV_OPA_COVER, 0);
-        lv_label_set_text(s_state_labels[i], !active ? "" : (connected ? "Connected" : "Waiting..."));
+        const int shown = shown_type(i);
+        const uint32_t icon_color = active ? UI_COLOR_TEXT : UI_COLOR_TEXT_DIM;
+
+        if (shown == SHOWN_EMPTY) {
+            ui_icon_draw_empty(s_slot_icons[i], icon_color);
+            lv_label_set_text(s_slot_names[i], "Empty");
+        } else {
+            ui_icon_draw(s_slot_icons[i], (device_type_t)shown, icon_color);
+            /* 슬롯 번호는 적지 않는다. 왼쪽부터 1, 2, 3으로 위치가 번호다. */
+            lv_label_set_text(s_slot_names[i], device_type_name((device_type_t)shown));
+        }
+        lv_obj_set_style_text_color(s_slot_names[i], lv_color_hex(active ? UI_COLOR_TEXT : UI_COLOR_TEXT_DIM), 0);
+        lv_label_set_text(s_slot_states[i], !active ? "" : (connected ? "Connected" : "Waiting..."));
+        lv_obj_set_style_border_opa(s_slots[i], active ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+        s_shown_types[i] = shown;
     }
-    lv_label_set_text_fmt(s_status_label, "Slot %d  %s", slot + 1,
-                          connected ? "connected" : "waiting for pairing or reconnect");
 }
+
+static bool types_changed(void)
+{
+    for (int i = 0; i < BLE_KBD_SLOT_COUNT; i++) {
+        if (s_shown_types[i] != shown_type(i)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void create_slot(lv_obj_t *screen, int slot, int x, int width)
+{
+    lv_obj_t *tile = lv_obj_create(screen);
+    lv_obj_remove_style_all(tile);
+    lv_obj_set_scrollable(tile, false);
+    lv_obj_set_pos(tile, x, SLOT_Y);
+    lv_obj_set_size(tile, width, SLOT_HEIGHT);
+    lv_obj_set_style_radius(tile, UI_RADIUS, 0);
+    lv_obj_set_style_bg_color(tile, lv_color_hex(UI_COLOR_PANEL), 0);
+    lv_obj_set_style_bg_opa(tile, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(tile, lv_color_hex(UI_SLOT_COLORS[slot]), 0);
+    lv_obj_set_style_border_width(tile, SLOT_BORDER_WIDTH, 0);
+    lv_obj_set_style_border_opa(tile, LV_OPA_TRANSP, 0);
+    lv_obj_add_event_cb(tile, on_slot_clicked, LV_EVENT_CLICKED, (void *)(intptr_t)slot);
+
+    lv_obj_t *icon = lv_obj_create(tile);
+    lv_obj_remove_style_all(icon);
+    lv_obj_set_clickable(icon, false);
+    lv_obj_set_scrollable(icon, false);
+    lv_obj_set_size(icon, UI_ICON_WIDTH, UI_ICON_HEIGHT);
+    lv_obj_set_pos(icon, (width - UI_ICON_WIDTH) / 2 - SLOT_BORDER_WIDTH, SLOT_ICON_Y);
+
+    lv_obj_t *name = lv_label_create(tile);
+    lv_label_set_text(name, "");
+    lv_obj_set_style_text_font(name, &lv_font_montserrat_20, 0);
+    lv_obj_align(name, LV_ALIGN_TOP_MID, 0, SLOT_NAME_Y);
+
+    lv_obj_t *state = lv_label_create(tile);
+    lv_label_set_text(state, "");
+    lv_obj_set_style_text_font(state, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(state, lv_color_hex(UI_SLOT_COLORS[slot]), 0);
+    lv_obj_align(state, LV_ALIGN_TOP_MID, 0, SLOT_STATE_Y);
+
+    s_slots[slot] = tile;
+    s_slot_icons[slot] = icon;
+    s_slot_names[slot] = name;
+    s_slot_states[slot] = state;
+}
+
+/* ---------- 주기적인 갱신 ---------- */
 
 static int brightness_for_idle(uint32_t idle_seconds)
 {
@@ -135,159 +378,125 @@ static void on_refresh(lv_timer_t *timer)
     static uint32_t tick;
     const int slot = ble_kbd_slot();
     const bool connected = ble_kbd_connected();
+    const bool state_changed = slot != s_shown_slot || (int)connected != s_shown_connected;
 
-    if (slot != s_shown_slot || (int)connected != s_shown_connected) {
-        show_state(slot, connected);
+    /* 연결이 맺어졌으면 이 슬롯에 기기가 등록된 것이다 */
+    if (connected) {
+        slot_config_mark_paired(slot);
+    }
+
+    if (state_changed || types_changed()) {
+        show_slots(slot, connected);
+    }
+    if (state_changed) {
         /* 슬롯이나 연결 상태가 바뀌면 화면을 다시 밝혀 보여 준다 (BOOT 버튼으로 바꾼 경우 포함) */
         display_note_activity();
         s_shown_slot = slot;
         s_shown_connected = connected;
     }
+    show_clock();
 
     display_set_brightness(brightness_for_idle(display_idle_seconds()));
 
-    /* 연결을 기다리는 동안에는 선택된 버튼을 깜빡인다 (LED와 같은 동작) */
+    /* 연결을 기다리는 동안에는 선택된 슬롯의 윤곽선을 깜빡인다 (보드 LED와 같은 동작) */
     tick++;
-    const bool dim = !connected && (tick / BLINK_PERIOD_TICKS) % 2 == 1;
-    lv_obj_set_style_bg_opa(s_buttons[slot], dim ? LV_OPA_50 : LV_OPA_COVER, 0);
+    const bool hidden = !connected && (tick / BLINK_PERIOD_TICKS) % 2 == 1;
+    lv_obj_set_style_border_opa(s_slots[slot], hidden ? LV_OPA_TRANSP : LV_OPA_COVER, 0);
 }
 
-static void create_slot_button(lv_obj_t *parent, int slot, int x, int y, int width, int height)
+/* ---------- 설정 화면: 슬롯별 기기 종류 ---------- */
+
+/* 설정 화면의 종류 버튼. [슬롯][종류] */
+static lv_obj_t *s_type_buttons[BLE_KBD_SLOT_COUNT][DEVICE_TYPE_COUNT];
+
+/* 그 슬롯에서 고른 종류의 버튼만 슬롯 색으로 칠한다 */
+static void show_selected_type(int slot)
 {
-    lv_obj_t *button = lv_button_create(parent);
-    lv_obj_set_pos(button, x, y);
-    lv_obj_set_size(button, width, height);
-    lv_obj_set_style_radius(button, BUTTON_RADIUS, 0);
-    lv_obj_set_style_shadow_width(button, 0, 0);
-    lv_obj_set_style_bg_color(button, lv_color_hex(COLOR_SLOT_IDLE), 0);
-    lv_obj_add_event_cb(button, on_button_clicked, LV_EVENT_CLICKED, (void *)(intptr_t)slot);
-
-    lv_obj_t *number = lv_label_create(button);
-    lv_label_set_text_fmt(number, "%d", slot + 1);
-    lv_obj_set_style_text_font(number, &lv_font_montserrat_48, 0);
-    lv_obj_set_style_text_color(number, lv_color_hex(COLOR_TEXT), 0);
-    lv_obj_align(number, LV_ALIGN_CENTER, 0, -16);
-
-    lv_obj_t *type = lv_label_create(button);
-    lv_label_set_text(type, "");
-    lv_obj_set_style_text_font(type, &lv_font_montserrat_14, 0);
-    lv_obj_set_style_text_color(type, lv_color_hex(COLOR_TEXT), 0);
-    lv_obj_align(type, LV_ALIGN_TOP_MID, 0, 4);
-    s_type_labels[slot] = type;
-
-    lv_obj_t *state = lv_label_create(button);
-    lv_label_set_text(state, "");
-    lv_obj_set_style_text_font(state, &lv_font_montserrat_14, 0);
-    lv_obj_set_style_text_color(state, lv_color_hex(COLOR_TEXT), 0);
-    lv_obj_align(state, LV_ALIGN_BOTTOM_MID, 0, -8);
-
-    s_buttons[slot] = button;
-    s_state_labels[slot] = state;
+    const device_type_t selected = slot_config_type(slot);
+    for (int type = 0; type < DEVICE_TYPE_COUNT; type++) {
+        const uint32_t color = type == (int)selected ? UI_SLOT_COLORS[slot] : UI_COLOR_CONTROL;
+        lv_obj_set_style_bg_color(s_type_buttons[slot][type], lv_color_hex(color), 0);
+    }
 }
 
-/* 설정 화면의 한 줄: 슬롯 번호와 기기 종류 선택 버튼 */
+static void on_type_clicked(lv_event_t *event)
+{
+    /* user_data에 슬롯과 종류를 함께 담았다 */
+    const int packed = (int)(intptr_t)lv_event_get_user_data(event);
+    const int slot = packed / DEVICE_TYPE_COUNT;
+    const device_type_t type = (device_type_t)(packed % DEVICE_TYPE_COUNT);
+
+    /* 메인 화면의 아이콘은 on_refresh()가 바뀐 종류를 보고 다시 그린다 */
+    slot_config_set_type(slot, type);
+    /* 종류를 골랐으면 쓰는 슬롯이다. 아직 연결된 적이 없어도 그 기기의 아이콘을 보여 준다. */
+    slot_config_mark_paired(slot);
+    show_selected_type(slot);
+}
+
+/* 설정 화면의 한 줄: 슬롯 번호와 기기 종류 버튼 (아이콘과 이름) */
 static void create_type_row(lv_obj_t *parent, int slot, int y)
 {
-    static const char *const TYPE_MAP[] = {"Win", "Mac", "iPad", "Android", ""};
-    _Static_assert(DEVICE_TYPE_COUNT == 4, "TYPE_MAP의 순서와 개수는 device_type_t와 같아야 한다");
-
     lv_obj_t *number = lv_label_create(parent);
     lv_label_set_text_fmt(number, "%d", slot + 1);
     lv_obj_set_style_text_font(number, &lv_font_montserrat_48, 0);
-    lv_obj_set_style_text_color(number, lv_color_hex(SLOT_COLORS[slot]), 0);
-    lv_obj_set_pos(number, MARGIN + 4, y + (SETTINGS_ROW_HEIGHT - 48) / 2);
+    lv_obj_set_style_text_color(number, lv_color_hex(UI_SLOT_COLORS[slot]), 0);
+    lv_obj_set_pos(number, UI_MARGIN + 4, y + (SETTINGS_ROW_HEIGHT - 48) / 2);
 
-    lv_obj_t *selector = lv_buttonmatrix_create(parent);
-    lv_buttonmatrix_set_map(selector, TYPE_MAP);
-    lv_buttonmatrix_set_button_ctrl_all(selector, LV_BUTTONMATRIX_CTRL_CHECKABLE);
-    lv_buttonmatrix_set_one_checked(selector, true);
-    lv_buttonmatrix_set_button_ctrl(selector, slot_config_type(slot), LV_BUTTONMATRIX_CTRL_CHECKED);
-    lv_obj_set_pos(selector, SETTINGS_SELECTOR_X, y);
-    lv_obj_set_size(selector, DISPLAY_WIDTH - SETTINGS_SELECTOR_X - MARGIN, SETTINGS_ROW_HEIGHT);
-    lv_obj_set_style_bg_opa(selector, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_border_width(selector, 0, 0);
-    lv_obj_set_style_pad_all(selector, 0, 0);
-    lv_obj_set_style_pad_gap(selector, 8, 0);
-    lv_obj_set_style_text_font(selector, &lv_font_montserrat_20, LV_PART_ITEMS);
-    lv_obj_set_style_text_color(selector, lv_color_hex(COLOR_TEXT), LV_PART_ITEMS);
-    lv_obj_set_style_shadow_width(selector, 0, LV_PART_ITEMS);
-    lv_obj_set_style_radius(selector, BUTTON_RADIUS, LV_PART_ITEMS);
-    lv_obj_set_style_bg_color(selector, lv_color_hex(COLOR_SLOT_IDLE), LV_PART_ITEMS);
-    lv_obj_set_style_bg_color(selector, lv_color_hex(SLOT_COLORS[slot]), LV_PART_ITEMS | LV_STATE_CHECKED);
-    lv_obj_add_event_cb(selector, on_type_selected, LV_EVENT_VALUE_CHANGED, (void *)(intptr_t)slot);
+    const int total = DISPLAY_WIDTH - SETTINGS_SELECTOR_X - UI_MARGIN;
+    const int width = (total - (DEVICE_TYPE_COUNT - 1) * SETTINGS_BUTTON_GAP) / DEVICE_TYPE_COUNT;
+    for (int type = 0; type < DEVICE_TYPE_COUNT; type++) {
+        lv_obj_t *button = lv_button_create(parent);
+        lv_obj_set_pos(button, SETTINGS_SELECTOR_X + type * (width + SETTINGS_BUTTON_GAP), y);
+        lv_obj_set_size(button, width, SETTINGS_ROW_HEIGHT);
+        lv_obj_set_style_radius(button, UI_RADIUS, 0);
+        lv_obj_set_style_shadow_width(button, 0, 0);
+        lv_obj_set_style_pad_all(button, 0, 0);
+        lv_obj_add_event_cb(button, on_type_clicked, LV_EVENT_CLICKED,
+                            (void *)(intptr_t)(slot * DEVICE_TYPE_COUNT + type));
+
+        lv_obj_t *icon = ui_icon_create(button, (device_type_t)type, UI_COLOR_TEXT, SETTINGS_ICON_SCALE);
+        lv_obj_align(icon, LV_ALIGN_CENTER, 0, -9);
+
+        lv_obj_t *name = lv_label_create(button);
+        lv_label_set_text(name, device_type_name((device_type_t)type));
+        lv_obj_set_style_text_font(name, &lv_font_montserrat_14, 0);
+        lv_obj_set_style_text_color(name, lv_color_hex(UI_COLOR_TEXT), 0);
+        lv_obj_align(name, LV_ALIGN_BOTTOM_MID, 0, -5);
+
+        s_type_buttons[slot][type] = button;
+    }
+    show_selected_type(slot);
 }
 
 static void create_settings_screen(void)
 {
-    s_settings_screen = lv_obj_create(NULL);
-    lv_obj_set_style_bg_color(s_settings_screen, lv_color_hex(COLOR_BACKGROUND), 0);
-    lv_obj_remove_flag(s_settings_screen, LV_OBJ_FLAG_SCROLLABLE);
-
-    lv_obj_t *back = lv_button_create(s_settings_screen);
-    lv_obj_set_pos(back, MARGIN, HEADER_BUTTON_Y);
-    lv_obj_set_size(back, HEADER_BUTTON_WIDTH, HEADER_BUTTON_HEIGHT);
-    lv_obj_set_ext_click_area(back, HEADER_BUTTON_EXTRA_TOUCH);
-    lv_obj_set_style_shadow_width(back, 0, 0);
-    lv_obj_set_style_bg_color(back, lv_color_hex(COLOR_SLOT_IDLE), 0);
-    lv_obj_add_event_cb(back, on_close_settings, LV_EVENT_CLICKED, NULL);
-    lv_obj_t *back_label = lv_label_create(back);
-    lv_label_set_text(back_label, LV_SYMBOL_LEFT " Back");
-    lv_obj_set_style_text_color(back_label, lv_color_hex(COLOR_TEXT), 0);
-    lv_obj_center(back_label);
-
-    lv_obj_t *title = lv_label_create(s_settings_screen);
-    lv_label_set_text(title, "Device type per slot");
-    lv_obj_set_style_text_font(title, &lv_font_montserrat_20, 0);
-    lv_obj_set_style_text_color(title, lv_color_hex(COLOR_TEXT), 0);
-    lv_obj_set_pos(title, MARGIN + HEADER_BUTTON_WIDTH + 16, MARGIN);
+    s_settings_screen = ui_screen_create();
+    ui_header_button_create(s_settings_screen, UI_MARGIN, LV_SYMBOL_LEFT " Back", on_close_settings);
+    ui_header_title_create(s_settings_screen, UI_MARGIN + UI_HEADER_BUTTON_WIDTH + 16, "Device type per slot");
 
     for (int i = 0; i < BLE_KBD_SLOT_COUNT; i++) {
-        create_type_row(s_settings_screen, i, SETTINGS_FIRST_ROW_Y + i * (SETTINGS_ROW_HEIGHT + SETTINGS_ROW_GAP));
+        create_type_row(s_settings_screen, i, UI_HEADER_HEIGHT + 4 + i * (SETTINGS_ROW_HEIGHT + SETTINGS_ROW_GAP));
     }
 }
 
-static void create_screen(void)
+/* ---------- 시작 ---------- */
+
+static void create_main_screen(void)
 {
-    lv_obj_t *screen = lv_screen_active();
-    s_main_screen = screen;
-    lv_obj_set_style_bg_color(screen, lv_color_hex(COLOR_BACKGROUND), 0);
-    lv_obj_remove_flag(screen, LV_OBJ_FLAG_SCROLLABLE);
+    s_main_screen = lv_screen_active();
+    lv_obj_set_style_bg_color(s_main_screen, lv_color_hex(UI_COLOR_BACKGROUND), 0);
+    lv_obj_set_scrollable(s_main_screen, false);
 
-    lv_obj_t *title = lv_label_create(screen);
-    lv_label_set_text(title, "KBD Bridge");
-    lv_obj_set_style_text_font(title, &lv_font_montserrat_20, 0);
-    lv_obj_set_style_text_color(title, lv_color_hex(COLOR_TEXT), 0);
-    lv_obj_set_pos(title, MARGIN, MARGIN);
+    create_clock(s_main_screen);
+    /* 설정 버튼은 글자가 없어 다른 위쪽 버튼의 절반 폭으로 둔다. 누르는 영역은 버튼 밖까지 넓혀져 있다. */
+    lv_obj_t *settings = ui_header_button_create(s_main_screen, DISPLAY_WIDTH - CORNER_MARGIN - SETTINGS_BUTTON_WIDTH,
+                                                 LV_SYMBOL_SETTINGS, on_open_settings);
+    lv_obj_set_width(settings, SETTINGS_BUTTON_WIDTH);
 
-    const int button_y = TITLE_HEIGHT;
-    const int button_height = DISPLAY_HEIGHT - TITLE_HEIGHT - STATUS_HEIGHT - MARGIN / 2;
-    const int button_width = (DISPLAY_WIDTH - 2 * MARGIN - (BLE_KBD_SLOT_COUNT - 1) * BUTTON_GAP) / BLE_KBD_SLOT_COUNT;
+    const int width = (DISPLAY_WIDTH - 2 * UI_MARGIN - (BLE_KBD_SLOT_COUNT - 1) * SLOT_GAP) / BLE_KBD_SLOT_COUNT;
     for (int i = 0; i < BLE_KBD_SLOT_COUNT; i++) {
-        create_slot_button(screen, i, MARGIN + i * (button_width + BUTTON_GAP), button_y, button_width, button_height);
+        create_slot(s_main_screen, i, UI_MARGIN + i * (width + SLOT_GAP), width);
     }
-
-    lv_obj_t *settings = lv_button_create(screen);
-    lv_obj_set_size(settings, HEADER_BUTTON_WIDTH, HEADER_BUTTON_HEIGHT);
-    lv_obj_set_pos(settings, DISPLAY_WIDTH - MARGIN - HEADER_BUTTON_WIDTH, HEADER_BUTTON_Y);
-    lv_obj_set_ext_click_area(settings, HEADER_BUTTON_EXTRA_TOUCH);
-    lv_obj_set_style_shadow_width(settings, 0, 0);
-    lv_obj_set_style_bg_color(settings, lv_color_hex(COLOR_SLOT_IDLE), 0);
-    lv_obj_add_event_cb(settings, on_open_settings, LV_EVENT_CLICKED, NULL);
-    lv_obj_t *settings_label = lv_label_create(settings);
-    lv_label_set_text(settings_label, LV_SYMBOL_SETTINGS);
-    lv_obj_set_style_text_color(settings_label, lv_color_hex(COLOR_TEXT), 0);
-    lv_obj_center(settings_label);
-
-    s_status_label = lv_label_create(screen);
-    lv_label_set_text(s_status_label, "");
-    lv_obj_set_style_text_font(s_status_label, &lv_font_montserrat_14, 0);
-    lv_obj_set_style_text_color(s_status_label, lv_color_hex(COLOR_TEXT_DIM), 0);
-    lv_obj_set_pos(s_status_label, MARGIN, DISPLAY_HEIGHT - STATUS_HEIGHT + 10);
-
-    create_settings_screen();
-    show_types();
-
-    lv_timer_create(on_refresh, REFRESH_PERIOD_MS, NULL);
 }
 
 esp_err_t ui_start(ui_slot_request_cb_t on_slot_request)
@@ -296,7 +505,10 @@ esp_err_t ui_start(ui_slot_request_cb_t on_slot_request)
     if (!lvgl_port_lock(0)) {
         return ESP_ERR_TIMEOUT;
     }
-    create_screen();
+    create_main_screen();
+    create_settings_screen();
+    s_time_screen = ui_time_screen_create(show_main_screen);
+    lv_timer_create(on_refresh, REFRESH_PERIOD_MS, NULL);
     lvgl_port_unlock();
     return ESP_OK;
 }
