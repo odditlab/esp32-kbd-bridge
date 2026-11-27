@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 /*
@@ -38,3 +39,18 @@ void datetime_to_12h(int hour24, int *hour12, bool *pm);
 
 /** 12시간제(1~12)와 오전/오후를 24시간제 시(0~23)로 바꾼다. */
 int datetime_from_12h(int hour12, bool pm);
+
+/*
+ * 블루투스 표준 "Current Time" 값 (Current Time Service 0x1805, 특성 0x2A2B). 10바이트다:
+ *   연(2바이트, 낮은 바이트 먼저), 월, 일, 시, 분, 초, 요일(1 = 월 ... 7 = 일, 0 = 모름),
+ *   1/256초, 바뀐 이유.
+ */
+#define DATETIME_CTS_LEN 10
+/* 요일 뒤의 두 바이트는 없어도 받는다 */
+#define DATETIME_CTS_MIN_LEN 7
+
+/** Current Time 값을 읽는다. 길이가 모자라거나 없는 날짜면 false. 요일은 받은 값을 쓰지 않고 날짜로 계산한다. */
+bool datetime_from_cts(const uint8_t *data, size_t length, datetime_t *dt);
+
+/** Current Time 값을 만든다. out은 DATETIME_CTS_LEN 바이트다. dt는 유효해야 한다. */
+void datetime_to_cts(const datetime_t *dt, uint8_t *out);

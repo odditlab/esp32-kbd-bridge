@@ -4,6 +4,7 @@
  * 광고·보안 설정은 그 예제의 esp_hid_gap.c를 그대로 쓴다.
  */
 #include "ble_kbd.h"
+#include "time_service.h"
 
 #include <string.h>
 #include "freertos/FreeRTOS.h"
@@ -440,6 +441,10 @@ esp_err_t ble_kbd_start(const char *device_name, int slot)
 
     ble_store_config_init();
     ble_hs_cfg.store_status_cb = ble_store_util_status_rr;
+    /* 시간을 받는 서비스. 없어도 키보드는 동작하므로 실패해도 계속한다. HID 서비스 뒤에 등록한다. */
+    if (time_service_register() != ESP_OK) {
+        ESP_LOGW(TAG, "시간 서비스 없이 계속함");
+    }
     /* esp_hid의 등록 콜백 앞에 우리 것을 끼운다. 특성 등록은 호스트가 시작될 때 일어난다. */
     s_hid_register_cb = ble_hs_cfg.gatts_register_cb;
     ble_hs_cfg.gatts_register_cb = on_gatt_register;

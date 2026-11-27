@@ -91,3 +91,42 @@ int datetime_from_12h(int hour12, bool pm)
 {
     return hour12 % 12 + (pm ? 12 : 0);
 }
+
+bool datetime_from_cts(const uint8_t *data, size_t length, datetime_t *dt)
+{
+    if (length < DATETIME_CTS_MIN_LEN) {
+        return false;
+    }
+    datetime_t parsed = {
+        .year = data[0] | (data[1] << 8),
+        .month = data[2],
+        .day = data[3],
+        .hour = data[4],
+        .minute = data[5],
+        .second = data[6],
+    };
+    if (!datetime_is_valid(&parsed)) {
+        return false;
+    }
+    /* 요일을 채우려고 한 번 변환한다 */
+    datetime_from_seconds(datetime_to_seconds(&parsed), dt);
+    return true;
+}
+
+void datetime_to_cts(const datetime_t *dt, uint8_t *out)
+{
+    datetime_t with_weekday;
+    datetime_from_seconds(datetime_to_seconds(dt), &with_weekday);
+
+    out[0] = (uint8_t)(dt->year & 0xFF);
+    out[1] = (uint8_t)(dt->year >> 8);
+    out[2] = (uint8_t)dt->month;
+    out[3] = (uint8_t)dt->day;
+    out[4] = (uint8_t)dt->hour;
+    out[5] = (uint8_t)dt->minute;
+    out[6] = (uint8_t)dt->second;
+    /* 우리 요일은 0 = 일요일, Current Time은 1 = 월요일 ... 7 = 일요일 */
+    out[7] = (uint8_t)(with_weekday.weekday == 0 ? 7 : with_weekday.weekday);
+    out[8] = 0; /* 1/256초 */
+    out[9] = 0; /* 바뀐 이유: 없음 */
+}

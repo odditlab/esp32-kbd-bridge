@@ -1,0 +1,175 @@
+<#
+.SYNOPSIS
+    Sends this PC's current local time to a paired "KBD Bridge" over Bluetooth LE.
+
+.DESCRIPTION
+    The bridge exposes the standard Current Time Service (0x1805). This script finds paired
+    Bluetooth LE devices with the given name, and for each one that is connected right now,
+    writes the local date and time to its Current Time characteristic (0x2A2B).
+
+    Run it with Windows PowerShell 5.1 (powershell.exe). PowerShell 7 (pwsh.exe) cannot load
+    the Windows Runtime types this script uses.
+
+    This file is ASCII only on purpose: Windows PowerShell 5.1 misreads UTF-8 scripts without a BOM.
+
+.PARAMETER DeviceName
+    Bluetooth name of the bridge. Default: "KBD Bridge".
+
+.PARAMETER Quiet
+    Print nothing unless something fails. Use this from Task Scheduler.
+
+.EXAMPLE
+    powershell.exe -NoProfile -File .\Sync-KbdBridgeTime.ps1
+
+.NOTES
+    Exit codes: 0 = time sent to at least one device, 1 = no connected device found,
+    2 = wrong PowerShell edition, 3 = found a device but the write failed.
+#>
+[CmdletBinding()]
+param(
+    [string]$DeviceName = 'KBD Bridge',
+    [switch]$Quiet
+)
+
+$ErrorActionPreference = 'Stop'
+
+$CurrentTimeServiceUuid = [Guid]'00001805-0000-1000-8000-00805f9b34fb'
+$CurrentTimeUuid = [Guid]'00002a2b-0000-1000-8000-00805f9b34fb'
+$AsyncTimeoutMs = 15000
+
+function Write-Info([string]$Message) {
+    if (-not $Quiet) {
+        Write-Host $Message
+    }
+}
+
+if ($PSVersionTable.PSEdition -ne 'Desktop') {
+    # Not Write-Error: with ErrorActionPreference = Stop it would end the script before "exit 2".
+    [Console]::Error.WriteLine('Run this script with Windows PowerShell 5.1 (powershell.exe), not PowerShell 7 (pwsh.exe).')
+    exit 2
+}
+
+# Load the Windows Runtime types.
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+[void][Windows.Devices.Enumeration.DeviceInformation, Windows.Devices.Enumeration, ContentType = WindowsRuntime]
+[void][Windows.Devices.Bluetooth.BluetoothLEDevice, Windows.Devices.Bluetooth, ContentType = WindowsRuntime]
+[void][Windows.Devices.Bluetooth.BluetoothCacheMode, Windows.Devices.Bluetooth, ContentType = WindowsRuntime]
+[void][Windows.Devices.Bluetooth.GenericAttributeProfile.GattCharacteristic, Windows.Devices.Bluetooth, ContentType = WindowsRuntime]
+[void][Windows.Storage.Streams.DataWriter, Windows.Storage.Streams, ContentType = WindowsRuntime]
+
+# Windows Runtime calls are asynchronous. This turns one into a blocking call.
+$AsTaskMethod = [System.WindowsRuntimeSystemExtensions].GetMethods() |
+    Where-Object {
+        $_.Name -eq 'AsTask' -and
+        $_.GetParameters().Count -eq 1 -and
+        $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+    } |
+    Select-Object -First 1
+
+function Wait-Async($Operation, [Type]$ResultType) {
+    $task = $AsTaskMethod.MakeGenericMethod($ResultType).Invoke($null, @($Operation))
+    if (-not $task.Wait($AsyncTimeoutMs)) {
+        throw 'Timed out waiting for a Bluetooth operation.'
+    }
+    return $task.Result
+}
+
+# Current Time value: year (2 bytes, little endian), month, day, hour, minute, second,
+# day of week (1 = Monday ... 7 = Sunday), fractions of a second, adjust reason.
+function Get-CurrentTimeBytes {
+    $now = Get-Date
+    $dayOfWeek = [int]$now.DayOfWeek
+    if ($dayOfWeek -eq 0) {
+        $dayOfWeek = 7
+    }
+    return [byte[]]@(
+        ($now.Year -band 0xFF), (($now.Year -shr 8) -band 0xFF),
+        $now.Month, $now.Day, $now.Hour, $now.Minute, $now.Second,
+        $dayOfWeek, 0, 0
+    )
+}
+
+# Returns $true if the time was written to this device.
+function Send-Time($Device) {
+    $uncached = [Windows.Devices.Bluetooth.BluetoothCacheMode]::Uncached
+
+    $servicesResult = Wait-Async ($Device.GetGattServicesForUuidAsync($CurrentTimeServiceUuid, $uncached)) `
+        ([Windows.Devices.Bluetooth.GenericAttributeProfile.GattDeviceServicesResult])
+    if ($servicesResult.Status -ne 'Success' -or $servicesResult.Services.Count -eq 0) {
+        Write-Warning "No Current Time Service on '$($Device.Name)' (status: $($servicesResult.Status)). The firmware may be too old, or the device may need to be removed and paired again."
+        return $false
+    }
+    $service = $servicesResult.Services[0]
+
+    try {
+        $characteristicsResult = Wait-Async ($service.GetCharacteristicsForUuidAsync($CurrentTimeUuid, $uncached)) `
+            ([Windows.Devices.Bluetooth.GenericAttributeProfile.GattCharacteristicsResult])
+        if ($characteristicsResult.Status -ne 'Success' -or $characteristicsResult.Characteristics.Count -eq 0) {
+            Write-Warning "No Current Time characteristic on '$($Device.Name)' (status: $($characteristicsResult.Status))."
+            return $false
+        }
+
+        # Build the value as late as possible so the seconds are fresh.
+        $writer = [Windows.Storage.Streams.DataWriter]::new()
+        # The cast is needed: PowerShell unrolls the function's array into object[].
+        $writer.WriteBytes([byte[]](Get-CurrentTimeBytes))
+        $writeResult = Wait-Async ($characteristicsResult.Characteristics[0].WriteValueWithResultAsync($writer.DetachBuffer())) `
+            ([Windows.Devices.Bluetooth.GenericAttributeProfile.GattWriteResult])
+        if ($writeResult.Status -ne 'Success') {
+            Write-Warning "Writing the time to '$($Device.Name)' failed (status: $($writeResult.Status))."
+            return $false
+        }
+        return $true
+    }
+    finally {
+        $service.Dispose()
+    }
+}
+
+$selector = [Windows.Devices.Bluetooth.BluetoothLEDevice]::GetDeviceSelectorFromPairingState($true)
+$paired = Wait-Async ([Windows.Devices.Enumeration.DeviceInformation]::FindAllAsync($selector)) `
+    ([Windows.Devices.Enumeration.DeviceInformationCollection])
+
+$found = 0
+$sent = 0
+foreach ($info in $paired) {
+    if ($info.Name -ne $DeviceName) {
+        continue
+    }
+    $device = Wait-Async ([Windows.Devices.Bluetooth.BluetoothLEDevice]::FromIdAsync($info.Id)) `
+        ([Windows.Devices.Bluetooth.BluetoothLEDevice])
+    if ($null -eq $device) {
+        continue
+    }
+    try {
+        # Only talk to a bridge that is connected now. Asking a disconnected one would make
+        # Windows try to connect and wait until the timeout.
+        if ($device.ConnectionStatus -ne 'Connected') {
+            continue
+        }
+        $found++
+        # A Bluetooth error or timeout on one device must not stop the others, and must end in
+        # exit code 3 rather than a raw PowerShell error.
+        try {
+            if (Send-Time $device) {
+                $sent++
+                Write-Info "Time sent to '$($device.Name)': $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
+            }
+        }
+        catch {
+            Write-Warning "Sending the time to '$($device.Name)' failed: $($_.Exception.Message)"
+        }
+    }
+    finally {
+        $device.Dispose()
+    }
+}
+
+if ($sent -gt 0) {
+    exit 0
+}
+if ($found -gt 0) {
+    exit 3
+}
+Write-Info "No connected '$DeviceName' found."
+exit 1
