@@ -89,6 +89,29 @@ void ui_digit_show(ui_digit_t *digit, int value)
 
 /* ---------- 기기 아이콘 ---------- */
 
+uint32_t ui_icon_device_color(device_type_t type)
+{
+    static const uint32_t COLORS[DEVICE_TYPE_COUNT] = {
+        [DEVICE_TYPE_WINDOWS] = 0x1E9BFF,
+        [DEVICE_TYPE_MAC] = 0xFFFFFF,
+        [DEVICE_TYPE_IOS] = 0xFFFFFF,
+        [DEVICE_TYPE_ANDROID] = 0x3DDC84,
+    };
+    return (unsigned)type < DEVICE_TYPE_COUNT ? COLORS[type] : COLORS[DEVICE_TYPE_WINDOWS];
+}
+
+const lv_image_dsc_t *ui_icon_glow(device_type_t type)
+{
+    switch (type) {
+    case DEVICE_TYPE_MAC:
+        return &ui_icon_apple_glow;
+    case DEVICE_TYPE_IOS:
+        return &ui_icon_ios_glow;
+    default:
+        return NULL;
+    }
+}
+
 lv_obj_t *ui_icon_create(lv_obj_t *parent, device_type_t type, uint32_t color, int scale_percent)
 {
     /* 기기 종류별 아이콘 (Font Awesome Free, ui_icons_data.c) */

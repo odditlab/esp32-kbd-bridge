@@ -42,6 +42,24 @@ LV_IMAGE_DECLARE(ui_icon_windows);
 LV_IMAGE_DECLARE(ui_icon_apple);
 LV_IMAGE_DECLARE(ui_icon_ios); /* 태블릿의 화면 자리에 애플 로고를 넣은 것 */
 LV_IMAGE_DECLARE(ui_icon_android);
+/* 아이콘을 흐리게 번지게 한 빛. 아이콘보다 사방으로 UI_ICON_GLOW_PAD만큼 크다. */
+LV_IMAGE_DECLARE(ui_icon_apple_glow);
+LV_IMAGE_DECLARE(ui_icon_ios_glow);
+
+/** 빛 그림이 아이콘 바깥으로 번지는 폭 (tools/make_icons.py의 GLOW_PAD와 같아야 한다) */
+#define UI_ICON_GLOW_PAD 10
+
+/**
+ * 연결된 기기를 나타내는 색. Win은 파랑, Android는 초록, Mac과 iOS는 흰색이다.
+ * 범위를 벗어난 종류는 Win으로 본다.
+ */
+uint32_t ui_icon_device_color(device_type_t type);
+
+/**
+ * 기기 종류에 맞는 빛 그림. 빛나게 그리지 않는 종류(Win, Android)는 NULL.
+ * 아이콘과 가운데를 맞춰 아이콘 뒤에 깔고, ui_icon_device_color()의 색을 입힌다.
+ */
+const lv_image_dsc_t *ui_icon_glow(device_type_t type);
 
 /**
  * box 안에 기기 종류에 맞는 아이콘을 다시 그린다. box는 UI_ICON_WIDTH x UI_ICON_HEIGHT여야 한다.
