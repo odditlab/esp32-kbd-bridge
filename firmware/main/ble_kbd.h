@@ -50,6 +50,15 @@ int ble_kbd_slot(void);
  */
 esp_err_t ble_kbd_switch_slot(int slot);
 
+/**
+ * 한 슬롯의 페어링 정보만 지운다. 그 슬롯에 연결돼 있으면 끊고, 지운 뒤 그 슬롯에서 다시 페어링을 기다린다.
+ * 상대 기기에서도 등록을 지워야 다시 페어링할 수 있다.
+ * 그 슬롯에 어떤 기기가 등록됐는지 기록이 없거나(이 기능이 생긴 뒤로 연결된 적이 없음) 그 기기의 등록 정보가
+ * 없으면 ESP_ERR_NOT_FOUND를 돌려준다. 연결을 끊지 못하면 ESP_ERR_TIMEOUT, 지우다 실패하면 ESP_FAIL이다.
+ * ble_kbd_switch_slot()과 같은 태스크에서 불러야 한다.
+ */
+esp_err_t ble_kbd_forget_slot(int slot);
+
 /** 모든 슬롯의 페어링 정보를 지운다. 상대 기기에서도 등록을 지워야 다시 페어링할 수 있다. */
 esp_err_t ble_kbd_forget_all(void);
 

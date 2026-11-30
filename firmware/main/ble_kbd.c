@@ -11,6 +11,7 @@
 #include "freertos/semphr.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "nvs.h"
 #include "esp_hidd.h"
 #include "esp_hid_gap.h"
 #include "host/ble_att.h"
@@ -62,6 +63,117 @@ static volatile bool s_addr_ready;
 static SemaphoreHandle_t s_disconnect_sem;
 /* 광고 시작과 슬롯 전환은 여러 태스크(이벤트, 타이머, 버튼)에서 부르므로 한 번에 하나만 들어오게 한다 */
 static SemaphoreHandle_t s_adv_mutex;
+
+/*
+ * 슬롯마다 등록된 상대 기기의 주소 (종류 1바이트 + 주소 6바이트). 슬롯 하나만 지울 때 쓴다.
+ * 블루투스 스택은 등록 정보를 상대 주소로만 찾을 수 있고, 어느 슬롯에서 등록했는지는 알려 주지 않는다.
+ * 암호화 연결이 맺어질 때마다 적어 둔다. 블루투스 태스크가 쓰고 버튼 태스크가 읽고 지운다.
+ */
+#define PEER_RECORD_LEN 7
+#define PEER_TYPE_NONE 0xff
+#define PEERS_NVS_NAMESPACE "ble_kbd"
+#define PEERS_NVS_KEY "peers"
+static uint8_t s_peers[BLE_KBD_SLOT_COUNT][PEER_RECORD_LEN];
+static portMUX_TYPE s_peers_lock = portMUX_INITIALIZER_UNLOCKED;
+/* 저장을 한 번에 하나씩 한다. 두 태스크의 저장이 엇갈려 예전 내용이 나중에 쓰이지 않게 한다. */
+static SemaphoreHandle_t s_peers_save_mutex;
+
+static void save_peers(void)
+{
+    uint8_t stored[sizeof(s_peers)];
+    if (s_peers_save_mutex != NULL) {
+        xSemaphoreTake(s_peers_save_mutex, portMAX_DELAY);
+    }
+    portENTER_CRITICAL(&s_peers_lock);
+    memcpy(stored, s_peers, sizeof(stored));
+    portEXIT_CRITICAL(&s_peers_lock);
+
+    nvs_handle_t nvs;
+    esp_err_t err = nvs_open(PEERS_NVS_NAMESPACE, NVS_READWRITE, &nvs);
+    if (err == ESP_OK) {
+        err = nvs_set_blob(nvs, PEERS_NVS_KEY, stored, sizeof(stored));
+        if (err == ESP_OK) {
+            err = nvs_commit(nvs);
+        }
+        nvs_close(nvs);
+    }
+    if (s_peers_save_mutex != NULL) {
+        xSemaphoreGive(s_peers_save_mutex);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "상대 기기 주소 저장 실패: %s", esp_err_to_name(err));
+    }
+}
+
+static void load_peers(void)
+{
+    memset(s_peers, PEER_TYPE_NONE, sizeof(s_peers));
+    if (s_peers_save_mutex == NULL) {
+        s_peers_save_mutex = xSemaphoreCreateMutex();
+    }
+    nvs_handle_t nvs;
+    if (nvs_open(PEERS_NVS_NAMESPACE, NVS_READONLY, &nvs) != ESP_OK) {
+        return;
+    }
+    uint8_t stored[sizeof(s_peers)];
+    size_t length = sizeof(stored);
+    if (nvs_get_blob(nvs, PEERS_NVS_KEY, stored, &length) == ESP_OK && length == sizeof(stored)) {
+        memcpy(s_peers, stored, sizeof(stored));
+    }
+    nvs_close(nvs);
+}
+
+/* 연결할 때마다 바뀌는 임시 주소(resolvable private address)인지 */
+static bool is_temporary_address(const ble_addr_t *addr)
+{
+    return addr->type == BLE_ADDR_RANDOM && (addr->val[5] & 0xc0) == 0x40;
+}
+
+/* 그 주소의 등록 정보가 블루투스 스택에 있는지 */
+static bool has_bond(const ble_addr_t *addr)
+{
+    struct ble_store_key_sec key = {0};
+    struct ble_store_value_sec value;
+    key.peer_addr = *addr;
+    return ble_store_read_peer_sec(&key, &value) == 0;
+}
+
+/*
+ * 슬롯에 등록된 상대 기기의 주소를 적어 둔다. 바뀌었을 때만 저장한다.
+ * 처음 페어링할 때는 암호화가 먼저 끝나고 상대의 고정 주소는 그 뒤에 온다. 그 사이의 임시 주소는 적지 않는다
+ * (등록 정보는 고정 주소로 저장되므로 임시 주소로는 찾을 수 없다). 고정 주소를 받으면 다시 불린다.
+ */
+static void remember_peer(int slot, const ble_addr_t *addr)
+{
+    if (is_temporary_address(addr)) {
+        return;
+    }
+    uint8_t record[PEER_RECORD_LEN];
+    record[0] = addr->type;
+    memcpy(&record[1], addr->val, 6);
+
+    bool changed = false;
+    portENTER_CRITICAL(&s_peers_lock);
+    for (int i = 0; i < BLE_KBD_SLOT_COUNT; i++) {
+        const bool same = memcmp(s_peers[i], record, PEER_RECORD_LEN) == 0;
+        if (i == slot && !same) {
+            memcpy(s_peers[i], record, PEER_RECORD_LEN);
+            changed = true;
+        } else if (i != slot && same) {
+            /*
+             * 같은 기기를 다른 슬롯에 다시 등록했다. 블루투스 스택은 한 기기의 등록 정보를 하나만 두므로
+             * 예전 슬롯의 등록은 이미 무효다. 예전 슬롯을 지울 때 지금 슬롯의 등록이 지워지지 않게 기록을 뺀다.
+             */
+            memset(s_peers[i], PEER_TYPE_NONE, PEER_RECORD_LEN);
+            changed = true;
+        }
+    }
+    portEXIT_CRITICAL(&s_peers_lock);
+    if (changed) {
+        ESP_LOGI(TAG, "슬롯 %d에 등록된 기기의 주소를 기록함", slot + 1);
+        save_peers();
+    }
+}
 static struct ble_gap_event_listener s_gap_listener;
 
 /* esp_hid_gap.c에 추가한 변수: 광고와 연결에 쓰는 우리 쪽 주소 종류 */
@@ -263,6 +375,15 @@ static int gap_listener_cb(struct ble_gap_event *event, void *arg)
             }
         }
         break;
+    case BLE_GAP_EVENT_IDENTITY_RESOLVED: {
+        /* 처음 페어링한 상대의 고정 주소를 이제 알았다 */
+        struct ble_gap_conn_desc desc;
+        if (event->identity_resolved.conn_handle == s_conn_handle &&
+            ble_gap_conn_find(s_conn_handle, &desc) == 0) {
+            remember_peer(s_slot, &desc.peer_id_addr);
+        }
+        break;
+    }
     case BLE_GAP_EVENT_DISCONNECT:
         s_connected = false;
         s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
@@ -430,6 +551,7 @@ void ble_hid_task_start_up(void)
     }
     ESP_LOGI(TAG, "암호화 연결 완료, 입력 전송 시작");
     s_connected = true;
+    remember_peer(s_slot, &desc.peer_id_addr);
     /* 연결된 기기에 잔량을 다시 알린다 */
     esp_hidd_dev_battery_set(s_hid_dev, REPORTED_BATTERY_PERCENT);
     /* 기기 종류를 자동으로 고르는 슬롯이면 상대 기기에게 어떤 기기인지 물어본다 */
@@ -500,6 +622,7 @@ esp_err_t ble_kbd_start(const char *device_name, int slot)
     }
 
     ble_store_config_init();
+    load_peers();
     ble_hs_cfg.store_status_cb = ble_store_util_status_rr;
     /* 시간을 받는 서비스. 없어도 키보드는 동작하므로 실패해도 계속한다. HID 서비스 뒤에 등록한다. */
     if (time_service_register() != ESP_OK) {
@@ -613,6 +736,68 @@ esp_err_t ble_kbd_switch_slot(int slot)
     return err;
 }
 
+esp_err_t ble_kbd_forget_slot(int slot)
+{
+    if (slot < 0 || slot >= BLE_KBD_SLOT_COUNT) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!s_hid_dev) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    esp_err_t err = ESP_OK;
+    xSemaphoreTake(s_adv_mutex, portMAX_DELAY);
+    /* 다른 슬롯을 지울 때는 지금 연결과 광고를 건드리지 않는다 */
+    const bool current = slot == s_slot;
+    ble_addr_t peer = {.type = PEER_TYPE_NONE};
+
+    if (current) {
+        s_switching = true;
+        /* 연결돼 있으면 지금 연결된 기기의 주소가 가장 확실하다 */
+        struct ble_gap_conn_desc desc;
+        if (s_conn_handle != BLE_HS_CONN_HANDLE_NONE && ble_gap_conn_find(s_conn_handle, &desc) == 0 &&
+            desc.sec_state.encrypted && !is_temporary_address(&desc.peer_id_addr)) {
+            peer = desc.peer_id_addr;
+        }
+        if (!go_idle()) {
+            ESP_LOGW(TAG, "기존 연결을 끊지 못해 슬롯 %d의 페어링 정보를 지우지 않음", slot + 1);
+            err = ESP_ERR_TIMEOUT;
+        }
+    }
+    if (err == ESP_OK) {
+        portENTER_CRITICAL(&s_peers_lock);
+        if (peer.type == PEER_TYPE_NONE && s_peers[slot][0] != PEER_TYPE_NONE) {
+            peer.type = s_peers[slot][0];
+            memcpy(peer.val, &s_peers[slot][1], 6);
+        }
+        const bool had_record = s_peers[slot][0] != PEER_TYPE_NONE;
+        portEXIT_CRITICAL(&s_peers_lock);
+
+        if (peer.type == PEER_TYPE_NONE || !has_bond(&peer)) {
+            ESP_LOGW(TAG, "슬롯 %d에 등록된 기기의 페어링 정보를 찾지 못함 (주소 기록 %s)", slot + 1,
+                     peer.type == PEER_TYPE_NONE ? "없음" : "있음");
+            err = ESP_ERR_NOT_FOUND;
+        } else {
+            const int rc = ble_store_util_delete_peer(&peer);
+            ESP_LOGW(TAG, "슬롯 %d의 페어링 정보를 지움 (rc=%d)", slot + 1, rc);
+            err = rc == 0 ? ESP_OK : ESP_FAIL;
+        }
+        /* 지우지 못했으면 다시 시도할 수 있게 주소 기록을 남겨 둔다 */
+        if (err != ESP_FAIL && had_record) {
+            portENTER_CRITICAL(&s_peers_lock);
+            memset(s_peers[slot], PEER_TYPE_NONE, PEER_RECORD_LEN);
+            portEXIT_CRITICAL(&s_peers_lock);
+            save_peers();
+        }
+    }
+    if (current) {
+        s_switching = false;
+        start_advertising_locked();
+    }
+    xSemaphoreGive(s_adv_mutex);
+    return err;
+}
+
 esp_err_t ble_kbd_forget_all(void)
 {
     if (!s_hid_dev) {
@@ -628,6 +813,10 @@ esp_err_t ble_kbd_forget_all(void)
         err = ESP_ERR_TIMEOUT;
     } else {
         const int rc = ble_store_clear();
+        portENTER_CRITICAL(&s_peers_lock);
+        memset(s_peers, PEER_TYPE_NONE, sizeof(s_peers));
+        portEXIT_CRITICAL(&s_peers_lock);
+        save_peers();
         ESP_LOGW(TAG, "모든 페어링 정보를 지움 (rc=%d)", rc);
         err = rc == 0 ? ESP_OK : ESP_FAIL;
     }

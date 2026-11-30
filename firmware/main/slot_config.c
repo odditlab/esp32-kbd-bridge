@@ -218,6 +218,26 @@ void slot_config_mark_paired(int slot)
     save_paired();
 }
 
+void slot_config_clear_slot(int slot)
+{
+    if (!valid_slot(slot)) {
+        return;
+    }
+    lock_types();
+    s_paired[slot] = 0;
+    s_manual[slot] = 0;
+    s_types[slot] = DEVICE_TYPE_WINDOWS;
+    save_paired();
+    esp_err_t err = save_blob(NVS_KEY_MANUAL, s_manual);
+    if (err == ESP_OK) {
+        err = save_blob(NVS_KEY_TYPES, s_types);
+    }
+    unlock_types();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "슬롯 %d 초기화 저장 실패: %s", slot + 1, esp_err_to_name(err));
+    }
+}
+
 void slot_config_clear_paired(void)
 {
     for (int i = 0; i < BLE_KBD_SLOT_COUNT; i++) {
