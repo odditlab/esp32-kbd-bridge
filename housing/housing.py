@@ -64,11 +64,12 @@ WINDOW_CHAMFER   = 1.0   # 창 바깥쪽 모서리를 비스듬히 깎는 크기
 DISP_POCKET_DEPTH = 1.0  # 유리가 들어앉도록 벽 안쪽을 파는 깊이 (0 = 안 팜)
 DISP_POCKET_CLR   = 0.3  # 유리 자리 여유 (한쪽당)
 DISP_SCREW_D     = 3.0   # 화면 고정 나사 굵기: M3 = 3.0, M2.5 = 2.5
-DISP_SCREW_LEN   = 8.0   # 화면 고정 나사 길이. 구멍보다 길면 남는 만큼 나사 머리 밑에 고리(스페이서)를 끼운다
+DISP_SCREW_LEN   = 6.0   # 화면 고정 나사 길이. 구멍보다 길면 남는 만큼 나사 머리 밑에 고리(스페이서)를 끼운다
 DISP_SPACER_D    = 6.5   # 고리 바깥 지름
 DISP_PILOT_UNDER = 0.2   # 나사가 플라스틱을 파고들도록 구멍을 나사보다 작게 하는 양
 DISP_BOSS_D      = 6.0   # 화면 나사 기둥 지름
 DISP_FRONT_SKIN  = 0.8   # 나사 구멍이 앞면을 뚫지 않도록 남기는 두께
+DISP_SPACER_MIN  = 0.6   # 고리가 이보다 얇게 나오면 고리 없이 조인다 (나사 끝이 구멍 바닥에 그만큼 가까워진다)
 DISP_ACCESS_D    = 5.0   # 위쪽 화면 나사를 조일 드라이버가 지나가도록 뒷벽에 뚫는 구멍 지름 (0 = 안 뚫음)
 DISP_TOP_HOOKS   = True  # 화면 위쪽을 나사 대신 걸이로 잡는다 (위쪽 나사는 드라이버가 뒷벽에 막혀 조일 수 없다)
 HOOK_U           = 28.0  # 걸이 두 개의 위치: 화면 가운데에서 좌우로 떨어진 거리
@@ -209,6 +210,8 @@ DISP_HOLE_DEPTH = -DISP_FRONT_SKIN - W_PCB_FRONT               # 화면 기판 �
 # 나사 끝이 구멍 바닥에서 0.3 떨어지도록, 남는 길이를 고리 두께로 돌린다
 # 레이어 높이 0.2 로 딱 떨어지게 0.2 단위로 올림한다
 DISP_SPACER_T = max(0.0, math.ceil(round((DISP_SCREW_LEN - DISP_PCB_T - (DISP_HOLE_DEPTH - 0.3)) / 0.2, 3)) * 0.2)
+if DISP_SPACER_T < DISP_SPACER_MIN:                             # 한두 층짜리 고리는 쓸모가 없어 만들지 않는다
+    DISP_SPACER_T = 0.0
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT_DIR = os.path.join(HERE, "out")
