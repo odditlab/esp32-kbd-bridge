@@ -58,6 +58,8 @@ static const char *TAG = "bridge";
 
 /* 화면에서 요청한 슬롯. 가장 최근 요청 하나만 둔다. 버튼 태스크가 꺼내서 처리한다. */
 static QueueHandle_t s_slot_requests;
+/* 설정 화면에서 페어링을 지우기로 한 슬롯 */
+static QueueHandle_t s_forget_requests;
 /* 상대 기기를 보고 짐작한 기기 종류. 블루투스 태스크가 넣고 버튼 태스크가 꺼내 저장한다. */
 typedef struct {
     int slot;
@@ -173,6 +175,28 @@ static void on_ui_slot_request(int slot)
     xQueueOverwrite(s_slot_requests, &slot);
 }
 
+/* 화면(LVGL 태스크)에서 불린다. 지우는 데 시간이 걸리므로 요청만 남기고 바로 돌아간다. */
+static void on_ui_forget_request(int slot)
+{
+    xQueueSend(s_forget_requests, &slot, 0);
+}
+
+/* 한 슬롯의 페어링과 설정을 지운다. 지금 슬롯이었으면 true. */
+static bool forget_slot(int slot)
+{
+    const bool current = slot == ble_kbd_slot();
+    const esp_err_t err = ble_kbd_forget_slot(slot);
+    if (err != ESP_OK && err != ESP_ERR_NOT_FOUND) {
+        ESP_LOGW(TAG, "슬롯 %d 지우기 실패: %s", slot + 1, esp_err_to_name(err));
+        /* 지금 슬롯이었으면 연결은 이미 끊겼을 수 있다. 설정은 그대로 둔다. */
+        return current && err != ESP_ERR_TIMEOUT;
+    }
+    /* 등록 정보를 찾지 못했어도(기록 없음) 슬롯의 설정은 처음 상태로 돌린다 */
+    slot_config_clear_slot(slot);
+    ESP_LOGI(TAG, "슬롯 %d를 비움 (%s)", slot + 1, esp_err_to_name(err));
+    return current;
+}
+
 /* 쓰고 있는 슬롯을 비트로 모은다 (비트 n이 슬롯 n) */
 static uint32_t paired_slots_mask(void)
 {
@@ -251,6 +275,12 @@ static void button_task(void *arg)
             /* 사용자가 그사이 직접 골랐으면 slot_config가 무시한다. 화면은 바뀐 종류를 보고 스스로 다시 그린다. */
             slot_config_set_detected_type(detected.slot, detected.type);
         }
+        /* 자동으로 고른 종류를 먼저 반영한 뒤에 지운다. 순서가 반대면 지운 슬롯에 예전 기기의 종류가 남는다. */
+        int forget;
+        if (xQueueReceive(s_forget_requests, &forget, 0) == pdTRUE && forget_slot(forget)) {
+            /* 지우느라 연결을 끊었다. 그것을 "끊김"으로 세지 않는다. */
+            slot_fallback_reset(&fallback);
+        }
         run_slot_fallback(&fallback);
         vTaskDelay(pdMS_TO_TICKS(BUTTON_POLL_MS));
     }
@@ -270,7 +300,8 @@ static esp_err_t button_start(void)
     s_saved_slot = ble_kbd_slot();
     s_slot_requests = xQueueCreate(1, sizeof(int));
     s_detected_types = xQueueCreate(1, sizeof(detected_type_t));
-    if (s_slot_requests == NULL || s_detected_types == NULL) {
+    s_forget_requests = xQueueCreate(BLE_KBD_SLOT_COUNT, sizeof(int));
+    if (s_slot_requests == NULL || s_detected_types == NULL || s_forget_requests == NULL) {
         return ESP_ERR_NO_MEM;
     }
     if (xTaskCreate(button_task, "button", 4096, NULL, 3, NULL) != pdTRUE) {
@@ -304,7 +335,7 @@ void app_main(void)
         ESP_LOGW(TAG, "상태 LED 없이 계속함");
     }
     /* 화면도 없어도 키보드 전달에는 지장이 없다 */
-    if (display_start() != ESP_OK || ui_start(on_ui_slot_request) != ESP_OK) {
+    if (display_start() != ESP_OK || ui_start(on_ui_slot_request, on_ui_forget_request) != ESP_OK) {
         ESP_LOGW(TAG, "화면 없이 계속함");
     }
     ESP_LOGI(TAG, "준비됨: 블루투스 이름 \"%s\", 슬롯 %d", DEVICE_NAME, slot + 1);

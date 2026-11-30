@@ -37,6 +37,9 @@ bool slot_config_is_paired(int slot);
 /** 슬롯을 쓰고 있음을 기록한다. 이미 기록돼 있으면 아무것도 하지 않는다. */
 void slot_config_mark_paired(int slot);
 
+/** 한 슬롯을 처음 상태로 되돌린다: 등록 기록을 지우고, 기기 종류를 기본값으로 돌려 다시 자동으로 고르게 한다. */
+void slot_config_clear_slot(int slot);
+
 /** 모든 슬롯의 등록 기록을 지우고, 기기 종류를 다시 자동으로 고르게 한다 (BOOT 버튼을 길게 눌러 페어링을 지웠을 때). */
 void slot_config_clear_paired(void);
 

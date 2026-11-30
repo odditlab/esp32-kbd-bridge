@@ -77,10 +77,19 @@ static const dim_step_t DIM_STEPS[] = {
 #define SETTINGS_ROW_GAP 10
 #define SETTINGS_SELECTOR_X 64
 #define SETTINGS_BUTTON_GAP 8
+/* 줄 오른쪽 끝의 페어링 지우기 버튼 */
+#define SETTINGS_FORGET_WIDTH 48
+/* 지우기 확인 창 */
+#define CONFIRM_WIDTH 380
+#define CONFIRM_HEIGHT 190
+#define CONFIRM_BUTTON_WIDTH 150
+#define CONFIRM_BUTTON_HEIGHT 52
+#define UI_COLOR_DANGER 0xD64545
 /* 종류 버튼 안의 아이콘 크기 (메인 화면 아이콘의 %) */
 #define SETTINGS_ICON_SCALE 60
 
 static ui_slot_request_cb_t s_on_slot_request;
+static ui_slot_request_cb_t s_on_forget_request;
 
 static lv_obj_t *s_main_screen;
 static lv_obj_t *s_settings_screen;
@@ -431,6 +440,11 @@ static int brightness_for_idle(uint32_t idle_seconds)
     return BRIGHTNESS_ACTIVE;
 }
 
+/* 설정 화면에 지금 칠해 둔 종류. 밖에서 바뀌면(자동 선택, 페어링 지우기) 다시 칠한다. */
+static int s_settings_shown_types[BLE_KBD_SLOT_COUNT];
+
+static void show_selected_type(int slot);
+
 static void on_refresh(lv_timer_t *timer)
 {
     static uint32_t tick;
@@ -456,6 +470,12 @@ static void on_refresh(lv_timer_t *timer)
         show_slot(slot, true, connected, lit);
     }
     s_shown_lit = lit;
+    /* 설정 화면의 선택 표시도 밖에서 바뀐 종류(자동 선택, 페어링 지우기)를 따라간다 */
+    for (int i = 0; i < BLE_KBD_SLOT_COUNT; i++) {
+        if (s_settings_shown_types[i] != (int)slot_config_type(i)) {
+            show_selected_type(i);
+        }
+    }
     if (state_changed) {
         /* 슬롯이나 연결 상태가 바뀌면 화면을 다시 밝혀 보여 준다 (BOOT 버튼으로 바꾼 경우 포함) */
         display_note_activity();
@@ -476,6 +496,7 @@ static lv_obj_t *s_type_buttons[BLE_KBD_SLOT_COUNT][DEVICE_TYPE_COUNT];
 static void show_selected_type(int slot)
 {
     const device_type_t selected = slot_config_type(slot);
+    s_settings_shown_types[slot] = (int)selected;
     for (int type = 0; type < DEVICE_TYPE_COUNT; type++) {
         const uint32_t color = type == (int)selected ? UI_SLOT_COLORS[slot] : UI_COLOR_CONTROL;
         lv_obj_set_style_bg_color(s_type_buttons[slot][type], lv_color_hex(color), 0);
@@ -496,7 +517,96 @@ static void on_type_clicked(lv_event_t *event)
     show_selected_type(slot);
 }
 
-/* 설정 화면의 한 줄: 슬롯 번호와 기기 종류 버튼 (아이콘과 이름) */
+/* ---------- 페어링 지우기 확인 창 ---------- */
+
+static lv_obj_t *s_confirm;   /* 화면 전체를 덮는 막. 없으면 NULL */
+static int s_confirm_slot;
+
+static void close_confirm(void)
+{
+    if (s_confirm != NULL) {
+        lv_obj_delete(s_confirm);
+        s_confirm = NULL;
+    }
+}
+
+static void on_confirm_cancel(lv_event_t *event)
+{
+    close_confirm();
+}
+
+static void on_confirm_forget(lv_event_t *event)
+{
+    const int slot = s_confirm_slot;
+    close_confirm();
+    /* 지우는 데 시간이 걸리므로 요청만 넘긴다. 화면은 바뀐 상태를 보고 스스로 다시 그린다. */
+    if (s_on_forget_request != NULL) {
+        s_on_forget_request(slot);
+    }
+}
+
+static lv_obj_t *create_confirm_button(lv_obj_t *parent, const char *text, uint32_t color, lv_event_cb_t on_click)
+{
+    lv_obj_t *button = lv_button_create(parent);
+    lv_obj_set_size(button, CONFIRM_BUTTON_WIDTH, CONFIRM_BUTTON_HEIGHT);
+    lv_obj_set_style_radius(button, UI_RADIUS, 0);
+    lv_obj_set_style_shadow_width(button, 0, 0);
+    lv_obj_set_style_bg_color(button, lv_color_hex(color), 0);
+    lv_obj_add_event_cb(button, on_click, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *label = lv_label_create(button);
+    lv_label_set_text(label, text);
+    lv_obj_set_style_text_font(label, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_color(label, lv_color_hex(UI_COLOR_TEXT), 0);
+    lv_obj_center(label);
+    return button;
+}
+
+/* 지우기 버튼을 눌렀다. 실수로 지우지 않도록 한 번 더 묻는다. */
+static void on_forget_clicked(lv_event_t *event)
+{
+    close_confirm();
+    s_confirm_slot = (int)(intptr_t)lv_event_get_user_data(event);
+
+    /* 막이 뒤의 버튼을 가려서 창 밖을 눌러도 아무 일이 없다 */
+    s_confirm = lv_obj_create(lv_layer_top());
+    lv_obj_set_size(s_confirm, DISPLAY_WIDTH, DISPLAY_HEIGHT);
+    lv_obj_set_pos(s_confirm, 0, 0);
+    lv_obj_set_style_bg_color(s_confirm, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(s_confirm, LV_OPA_70, 0);
+    lv_obj_set_style_border_width(s_confirm, 0, 0);
+    lv_obj_set_style_radius(s_confirm, 0, 0);
+    lv_obj_set_style_pad_all(s_confirm, 0, 0);
+    lv_obj_set_scrollable(s_confirm, false);
+
+    lv_obj_t *panel = lv_obj_create(s_confirm);
+    lv_obj_set_size(panel, CONFIRM_WIDTH, CONFIRM_HEIGHT);
+    lv_obj_center(panel);
+    lv_obj_set_style_bg_color(panel, lv_color_hex(UI_COLOR_PANEL), 0);
+    lv_obj_set_style_border_width(panel, 0, 0);
+    lv_obj_set_style_radius(panel, UI_RADIUS, 0);
+    lv_obj_set_style_pad_all(panel, 16, 0);
+    lv_obj_set_scrollable(panel, false);
+
+    lv_obj_t *title = lv_label_create(panel);
+    lv_label_set_text_fmt(title, "Forget slot %d?", s_confirm_slot + 1);
+    lv_obj_set_style_text_font(title, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_color(title, lv_color_hex(UI_SLOT_COLORS[s_confirm_slot]), 0);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 0);
+
+    lv_obj_t *text = lv_label_create(panel);
+    lv_label_set_text(text, "Pairing for this slot will be erased.\nAlso remove \"KBD Bridge\" on that device.");
+    lv_obj_set_style_text_font(text, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(text, lv_color_hex(UI_COLOR_TEXT), 0);
+    lv_obj_set_style_text_align(text, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(text, LV_ALIGN_TOP_MID, 0, 38);
+
+    lv_obj_t *cancel = create_confirm_button(panel, "Cancel", UI_COLOR_CONTROL, on_confirm_cancel);
+    lv_obj_align(cancel, LV_ALIGN_BOTTOM_LEFT, 8, 0);
+    lv_obj_t *forget = create_confirm_button(panel, "Forget", UI_COLOR_DANGER, on_confirm_forget);
+    lv_obj_align(forget, LV_ALIGN_BOTTOM_RIGHT, -8, 0);
+}
+
+/* 설정 화면의 한 줄: 슬롯 번호, 기기 종류 버튼 (아이콘과 이름), 페어링 지우기 버튼 */
 static void create_type_row(lv_obj_t *parent, int slot, int y)
 {
     lv_obj_t *number = lv_label_create(parent);
@@ -505,7 +615,7 @@ static void create_type_row(lv_obj_t *parent, int slot, int y)
     lv_obj_set_style_text_color(number, lv_color_hex(UI_SLOT_COLORS[slot]), 0);
     lv_obj_set_pos(number, UI_MARGIN + 4, y + (SETTINGS_ROW_HEIGHT - 48) / 2);
 
-    const int total = DISPLAY_WIDTH - SETTINGS_SELECTOR_X - UI_MARGIN;
+    const int total = DISPLAY_WIDTH - SETTINGS_SELECTOR_X - UI_MARGIN - SETTINGS_FORGET_WIDTH - SETTINGS_BUTTON_GAP;
     const int width = (total - (DEVICE_TYPE_COUNT - 1) * SETTINGS_BUTTON_GAP) / DEVICE_TYPE_COUNT;
     for (int type = 0; type < DEVICE_TYPE_COUNT; type++) {
         lv_obj_t *button = lv_button_create(parent);
@@ -529,6 +639,19 @@ static void create_type_row(lv_obj_t *parent, int slot, int y)
         s_type_buttons[slot][type] = button;
     }
     show_selected_type(slot);
+
+    lv_obj_t *forget = lv_button_create(parent);
+    lv_obj_set_pos(forget, DISPLAY_WIDTH - UI_MARGIN - SETTINGS_FORGET_WIDTH, y);
+    lv_obj_set_size(forget, SETTINGS_FORGET_WIDTH, SETTINGS_ROW_HEIGHT);
+    lv_obj_set_style_radius(forget, UI_RADIUS, 0);
+    lv_obj_set_style_shadow_width(forget, 0, 0);
+    lv_obj_set_style_bg_color(forget, lv_color_hex(UI_COLOR_CONTROL), 0);
+    lv_obj_add_event_cb(forget, on_forget_clicked, LV_EVENT_CLICKED, (void *)(intptr_t)slot);
+    lv_obj_t *trash = lv_label_create(forget);
+    lv_label_set_text(trash, LV_SYMBOL_TRASH);
+    lv_obj_set_style_text_font(trash, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_color(trash, lv_color_hex(UI_COLOR_TEXT_DIM), 0);
+    lv_obj_center(trash);
 }
 
 static void on_settings_help(lv_event_t *event)
@@ -569,9 +692,10 @@ static void create_main_screen(void)
     }
 }
 
-esp_err_t ui_start(ui_slot_request_cb_t on_slot_request)
+esp_err_t ui_start(ui_slot_request_cb_t on_slot_request, ui_slot_request_cb_t on_forget_request)
 {
     s_on_slot_request = on_slot_request;
+    s_on_forget_request = on_forget_request;
     if (!lvgl_port_lock(0)) {
         return ESP_ERR_TIMEOUT;
     }
