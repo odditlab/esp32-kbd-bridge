@@ -59,7 +59,7 @@ Blender 5.3에서 만들었다.
 /Applications/Blender.app/Contents/MacOS/Blender -b --python housing/housing.py
 ```
 
-- `out/body.stl`, `out/base.stl`, `out/spacers.stl`(화면 나사용 고리 4개)이 만들어진다. 단위는 mm다. `out/` 폴더는 저장소에 넣지 않는다.
+- `out/body.stl`, `out/base.stl`, `out/spacers.stl`(화면 나사용 고리 4개)이 만들어진다. 단위는 mm다. 세 파일은 저장소에도 넣어 둔다. `housing.py`를 고치면 다시 만들어 함께 커밋한다.
 - 본체는 출력 방향(경사면이 바닥)으로 눕힌 상태로 저장된다.
 - 두 조각이 닫힌 형상인지 검사해 `PASS`/`FAIL`을 출력한다.
 - 그림 없이 빨리 확인하려면 끝에 `-- --no-render`를 붙인다.
