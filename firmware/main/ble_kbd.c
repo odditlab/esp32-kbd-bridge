@@ -281,6 +281,15 @@ void ble_kbd_set_leds_callback(ble_kbd_leds_cb_t callback)
     s_leds_cb = callback;
 }
 
+static ble_kbd_host_info_wanted_cb_t s_host_info_wanted;
+static host_probe_done_cb_t s_on_host_info;
+
+void ble_kbd_set_host_info_callbacks(ble_kbd_host_info_wanted_cb_t wanted, host_probe_done_cb_t on_info)
+{
+    s_host_info_wanted = wanted;
+    s_on_host_info = on_info;
+}
+
 static void notify_leds(uint8_t leds)
 {
     if (s_leds_cb) {
@@ -423,6 +432,10 @@ void ble_hid_task_start_up(void)
     s_connected = true;
     /* 연결된 기기에 잔량을 다시 알린다 */
     esp_hidd_dev_battery_set(s_hid_dev, REPORTED_BATTERY_PERCENT);
+    /* 기기 종류를 자동으로 고르는 슬롯이면 상대 기기에게 어떤 기기인지 물어본다 */
+    if (s_host_info_wanted != NULL && s_on_host_info != NULL && s_host_info_wanted(s_slot)) {
+        host_probe_start(s_conn_handle, s_slot, s_on_host_info);
+    }
 }
 
 static void nimble_host_task(void *param)

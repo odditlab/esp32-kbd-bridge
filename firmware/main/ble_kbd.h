@@ -4,6 +4,8 @@
 #include <stdint.h>
 #include "esp_err.h"
 
+#include "host_probe.h"
+
 /* 블루투스로 내보내는 키보드 입력 리포트의 길이: 조합키 1 + 예약 1 + 키 6 */
 #define BLE_KBD_REPORT_LEN 8
 
@@ -19,6 +21,15 @@ typedef void (*ble_kbd_leds_cb_t)(uint8_t leds);
 
 /** 표시등 상태를 받을 콜백을 정한다. ble_kbd_start() 전에 부른다. */
 void ble_kbd_set_leds_callback(ble_kbd_leds_cb_t callback);
+
+/** 그 슬롯에 연결된 상대 기기가 어떤 기기인지 물어볼지. 블루투스 태스크에서 불린다. */
+typedef bool (*ble_kbd_host_info_wanted_cb_t)(int slot);
+
+/**
+ * 암호화 연결이 맺어질 때마다 wanted(slot)를 불러, true면 상대 기기의 정보를 읽어 on_info로 알려 준다.
+ * 두 콜백 모두 블루투스 태스크에서 불리므로 오래 걸리는 일을 하면 안 된다. ble_kbd_start() 전에 부른다.
+ */
+void ble_kbd_set_host_info_callbacks(ble_kbd_host_info_wanted_cb_t wanted, host_probe_done_cb_t on_info);
 
 /** 블루투스 키보드를 시작하고, 주어진 슬롯(0부터)에서 페어링 가능한 상태(광고)로 만든다. */
 esp_err_t ble_kbd_start(const char *device_name, int slot);
