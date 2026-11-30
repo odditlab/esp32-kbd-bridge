@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key>
+    <string>kbdbridge-timesync</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.odditlab.kbdbridge.timesync</string>
+    <key>CFBundleName</key>
+    <string>KBD Bridge Time Sync</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>Sends the current time to the KBD Bridge keyboard adapter.</string>
+</dict>
+</plist>
