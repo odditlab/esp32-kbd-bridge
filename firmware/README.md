@@ -14,7 +14,7 @@ USB 마우스 ──> usb_kbd ──(이동량)──> mouse_relay ──> ble_k
 | 터치 화면 아래쪽의 기기 아이콘 (왼쪽부터 슬롯 1, 2, 3) | 그 슬롯으로 전환 |
 | 터치 화면의 시계, `AM`/`PM` 상자 | 시간 맞추기 화면 |
 | 시간 맞추기 화면과 설정 화면의 `Help` 버튼 | 도움말 화면 |
-| 터치 화면 오른쪽 위의 톱니바퀴 버튼 | 설정 화면. 슬롯마다 상대 기기의 종류(`Win`, `Mac`, `iOS`, `Android`)를 고른다 |
+| 터치 화면 오른쪽 위의 톱니바퀴 버튼 | 설정 화면. 슬롯마다 상대 기기의 종류(`Win`, `Mac`, `iOS`, `Android`)를 직접 고른다. 고르지 않은 슬롯은 연결될 때 자동으로 골라진다 |
 | `BOOT` 버튼 짧게 누름 | 다음 슬롯으로 전환 (1 → 2 → 3 → 1). 현재 연결을 끊고 그 슬롯의 기기가 다시 연결해 온다 |
 | `BOOT` 버튼 3초 이상 누름 | 모든 슬롯의 페어링 정보 삭제. 상대 기기에서도 등록을 지워야 다시 페어링할 수 있다 |
 
@@ -60,7 +60,7 @@ RGB LED: 슬롯 1 파랑, 슬롯 2 초록, 슬롯 3 보라. 연결되면 계속 
 
 ## 기기별 키 변환
 
-슬롯마다 상대 기기의 종류를 지정하면, 그 슬롯으로 보내는 키를 종류에 맞게 바꾼다. 종류는 NVS에 저장되고 처음에는 모두 `Win`이다.
+슬롯마다 상대 기기의 종류가 있고, 그 슬롯으로 보내는 키를 종류에 맞게 바꾼다. 종류는 NVS에 저장되고 처음에는 모두 `Win`이다. 연결되면 상대 기기를 보고 자동으로 고르며(아래 "기기 종류 자동 선택"), 설정 화면에서 직접 고를 수도 있다.
 
 | 기기 종류 | `한/영` 키 |
 |---|---|
@@ -70,6 +70,29 @@ RGB LED: 슬롯 1 파랑, 슬롯 2 초록, 슬롯 3 보라. 연결되면 계속 
 - `한/영` 키는 키보드에 따라 오른쪽 Alt 또는 LANG1(`0x90`)로 들어온다. 둘 다 `한/영`으로 본다. 그래서 `Mac`과 `iOS` 슬롯에서는 오른쪽 Alt(오른쪽 Option)를 따로 쓸 수 없다.
 - Ctrl, Win, Alt 키는 바꾸지 않는다. 맥에서는 Win 키가 Cmd, Alt 키가 Option으로 동작한다.
 - `한자` 키는 바꾸지 않는다.
+
+### 기기 종류 자동 선택
+
+상대 기기(PC, 폰)도 자기 정보를 블루투스로 내놓는다. 암호화 연결이 맺어지면 펌웨어가 그 가운데 세 가지를 읽어 기기 종류를 짐작한다.
+
+| 읽는 것 | 맥미니 | 윈도우 PC | 갤럭시 폰 |
+|---|---|---|---|
+| Appearance (`0x2A01`) | `0x0280` | `0x0080` (컴퓨터) | `0x0000` |
+| 제조사 이름 (`0x2A29`) | `Apple Inc.` | 없음 | 없음 |
+| 모델 번호 (`0x2A24`) | `Mac16,10` | 없음 | 없음 |
+
+규칙은 `host_detect.c`에 있다.
+
+- 제조사가 Apple이면: 모델이 `iPhone`, `iPad`, `iPod`로 시작하면 `iOS`, 그 밖에는 `Mac`.
+- Apple이 아니면: Appearance가 컴퓨터 계열이면 `Win`(태블릿은 `Android`), 전화 계열이면 `Android`. Appearance가 0이고 제조사와 모델이 없으면 `Android`.
+- 그 밖에는 알 수 없음으로 보고 바꾸지 않는다.
+
+- 사용자가 설정 화면에서 종류를 직접 고른 슬롯은 묻지도 바꾸지도 않는다. 이미 선택된 종류를 다시 눌러도 직접 고른 것으로 친다. `BOOT` 버튼을 길게 눌러 페어링을 모두 지우면 다시 자동으로 고른다.
+- 자동으로 고르는 슬롯은 연결될 때마다 다시 읽는다. 읽는 데 0.1~0.3초 걸렸고, 세 기기 모두 입력 전송에는 지장이 없었다.
+- 예전 펌웨어에서 넘어오면, 종류가 기본값(`Win`)이 아닌 슬롯은 직접 고른 것으로 보고 그대로 둔다. `Win`인 슬롯은 자동으로 고른다.
+- 상대 기기가 물음에 답하지 않으면 블루투스 스택이 30초 뒤 연결을 끊는다. 그런 일이 있었던 슬롯에는 전원을 껐다 켤 때까지 다시 묻지 않는다 (실제로 겪은 적은 없다).
+- Appearance가 0이고 제조사와 모델을 알려 주지 않는 기기는 모두 `Android`로 본다. 리눅스 PC 같은 기기도 여기에 걸릴 수 있다. `Win`과 `Android`는 키 변환이 같아서 아이콘만 달라진다.
+- 위 표의 기기 한 대씩만 본 규칙이다. 다른 안드로이드 폰, 다른 버전의 윈도우, 아이폰과 아이패드, 리눅스에서는 확인하지 않았다.
 - 변환 규칙은 `main/keymap.c`에 있고, PC에서 단위 시험을 돌릴 수 있다.
 
 ## 구성
@@ -83,7 +106,9 @@ RGB LED: 슬롯 1 파랑, 슬롯 2 초록, 슬롯 3 보라. 연결되면 계속 
 | `main/ble_kbd.c` | 블루투스 HID 키보드 겸 마우스 (NimBLE). 이름은 `KBD Bridge`, 번호 없는 페어링, 슬롯 전환 |
 | `main/keymap.c` | 기기 종류에 맞게 키보드 리포트를 바꾼다. ESP-IDF에 의존하지 않는 순수 C다 |
 | `main/slot_fallback.c` | 연결이 끊긴 채 오래 있으면 넘어갈 슬롯을 정하는 규칙. ESP-IDF에 의존하지 않는 순수 C다 |
-| `main/slot_config.c` | 슬롯별 기기 종류와 "쓰고 있는 슬롯인지"를 NVS에 저장하고 읽는다 |
+| `main/slot_config.c` | 슬롯별 기기 종류, "쓰고 있는 슬롯인지", "종류를 직접 골랐는지"를 NVS에 저장하고 읽는다 |
+| `main/host_probe.c` | 연결된 상대 기기에게 Appearance, 제조사, 모델을 물어본다 |
+| `main/host_detect.c` | 그 정보로 기기 종류를 짐작하는 규칙. ESP-IDF에 의존하지 않는 순수 C다 |
 | `main/datetime.c` | 날짜 계산 (윤년, 요일, 12시간제). ESP-IDF에 의존하지 않는 순수 C다 |
 | `main/wallclock.c` | 현재 시각. 맞춘 시각에 부팅 뒤 흐른 시간을 더해 센다 |
 | `main/time_service.c` | 상대 기기가 시각을 써 넣는 블루투스 서비스 (Current Time Service) |
@@ -249,6 +274,7 @@ cc -Wall -Wextra -fsanitize=address,undefined -I main test/test_keymap.c main/ke
 cc -Wall -Wextra -fsanitize=address,undefined -I main test/test_datetime.c main/datetime.c -o /tmp/t && /tmp/t
 cc -Wall -Wextra -fsanitize=address,undefined -I main test/test_keystroke.c main/keystroke.c -o /tmp/t && /tmp/t
 cc -Wall -Wextra -fsanitize=address,undefined -I main test/test_slot_fallback.c main/slot_fallback.c -o /tmp/t && /tmp/t
+cc -Wall -Wextra -fsanitize=address,undefined -I main test/test_host_detect.c main/host_detect.c -o /tmp/t && /tmp/t
 ```
 
 ## 빌드와 올리기

@@ -20,6 +20,7 @@
 
 #include "ble_kbd.h"
 #include "display.h"
+#include "host_detect.h"
 #include "keymap.h"
 #include "mouse_relay.h"
 #include "slot_config.h"
@@ -57,6 +58,12 @@ static const char *TAG = "bridge";
 
 /* 화면에서 요청한 슬롯. 가장 최근 요청 하나만 둔다. 버튼 태스크가 꺼내서 처리한다. */
 static QueueHandle_t s_slot_requests;
+/* 상대 기기를 보고 짐작한 기기 종류. 블루투스 태스크가 넣고 버튼 태스크가 꺼내 저장한다. */
+typedef struct {
+    int slot;
+    device_type_t type;
+} detected_type_t;
+static QueueHandle_t s_detected_types;
 
 static void on_usb_report(const uint8_t *usb_report)
 {
@@ -140,6 +147,26 @@ static bool switch_to_slot(int slot)
     return true;
 }
 
+/* 블루투스 태스크에서 불린다. 사용자가 기기 종류를 직접 고른 슬롯은 묻지 않는다. */
+static bool host_info_wanted(int slot)
+{
+    return slot_config_type_is_auto(slot);
+}
+
+/* 블루투스 태스크에서 불린다. 저장은 시간이 걸리므로 버튼 태스크로 넘긴다. */
+static void on_host_info(int slot, const host_info_t *info)
+{
+    const int type = host_detect_type(info);
+    ESP_LOGI(TAG, "슬롯 %d 상대 기기: appearance=%s0x%04x 제조사=\"%s\" 모델=\"%s\" -> %s", slot + 1,
+             info->has_appearance ? "" : "(없음)", info->appearance, info->manufacturer, info->model,
+             type == HOST_DETECT_UNKNOWN ? "알 수 없음" : device_type_name((device_type_t)type));
+    if (type == HOST_DETECT_UNKNOWN || s_detected_types == NULL) {
+        return;
+    }
+    const detected_type_t detected = {.slot = slot, .type = (device_type_t)type};
+    xQueueOverwrite(s_detected_types, &detected);
+}
+
 /* 화면(LVGL 태스크)에서 불린다. 전환은 시간이 걸리므로 요청만 남기고 바로 돌아간다. */
 static void on_ui_slot_request(int slot)
 {
@@ -219,6 +246,11 @@ static void button_task(void *arg)
             /* 사용자가 슬롯을 골랐다. 넘어가던 중이었으면 그만두고 고른 슬롯에 머문다. */
             slot_fallback_user_selected(&fallback, switch_to_slot(requested_slot));
         }
+        detected_type_t detected;
+        if (xQueueReceive(s_detected_types, &detected, 0) == pdTRUE) {
+            /* 사용자가 그사이 직접 골랐으면 slot_config가 무시한다. 화면은 바뀐 종류를 보고 스스로 다시 그린다. */
+            slot_config_set_detected_type(detected.slot, detected.type);
+        }
         run_slot_fallback(&fallback);
         vTaskDelay(pdMS_TO_TICKS(BUTTON_POLL_MS));
     }
@@ -237,7 +269,8 @@ static esp_err_t button_start(void)
     }
     s_saved_slot = ble_kbd_slot();
     s_slot_requests = xQueueCreate(1, sizeof(int));
-    if (s_slot_requests == NULL) {
+    s_detected_types = xQueueCreate(1, sizeof(detected_type_t));
+    if (s_slot_requests == NULL || s_detected_types == NULL) {
         return ESP_ERR_NO_MEM;
     }
     if (xTaskCreate(button_task, "button", 4096, NULL, 3, NULL) != pdTRUE) {
@@ -260,6 +293,7 @@ void app_main(void)
     const int slot = load_slot();
     /* 상대 기기의 Caps Lock, Scroll Lock 상태를 키보드의 표시등으로 넘긴다 */
     ble_kbd_set_leds_callback(usb_kbd_set_leds);
+    ble_kbd_set_host_info_callbacks(host_info_wanted, on_host_info);
     ESP_ERROR_CHECK(ble_kbd_start(DEVICE_NAME, slot));
     ESP_ERROR_CHECK(mouse_relay_start());
     ESP_ERROR_CHECK(usb_kbd_start(on_usb_report, mouse_relay_push));
