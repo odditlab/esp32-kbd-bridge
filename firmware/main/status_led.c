@@ -1,5 +1,6 @@
 #include "status_led.h"
 
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include "freertos/FreeRTOS.h"
@@ -14,6 +15,8 @@
 #define LED_BRIGHTNESS 16
 #define TICK_MS 100
 #define BLINK_HALF_PERIOD_TICKS 4
+/* 알림 깜빡임: 켜짐, 꺼짐, 켜짐, 꺼짐 */
+#define FLASH_TICKS 4
 
 typedef struct {
     uint8_t r, g, b;
@@ -28,6 +31,8 @@ static const color_t SLOT_COLORS[BLE_KBD_SLOT_COUNT] = {
 };
 
 static led_strip_handle_t s_strip;
+/* 남은 알림 깜빡임 틱. 다른 태스크가 채우고 LED 태스크가 줄인다. */
+static atomic_int s_flash_ticks;
 
 static void led_task(void *arg)
 {
@@ -35,8 +40,18 @@ static void led_task(void *arg)
     while (true) {
         const color_t color = SLOT_COLORS[ble_kbd_slot()];
         const bool blink_on = (tick / BLINK_HALF_PERIOD_TICKS) % 2 == 0;
+        /* 읽은 값과 줄인 값이 어긋나지 않게, 줄이면서 돌려받은 값으로 켜고 끈다 */
+        const int flash = atomic_load(&s_flash_ticks) > 0 ? atomic_fetch_sub(&s_flash_ticks, 1) : 0;
 
-        if (ble_kbd_connected() || blink_on) {
+        if (flash > 0) {
+            /* 알림이 슬롯 표시보다 먼저다 */
+            if (flash % 2 == 0) {
+                led_strip_set_pixel(s_strip, 0, LED_BRIGHTNESS, LED_BRIGHTNESS, LED_BRIGHTNESS);
+                led_strip_refresh(s_strip);
+            } else {
+                led_strip_clear(s_strip);
+            }
+        } else if (ble_kbd_connected() || blink_on) {
             led_strip_set_pixel(s_strip, 0, color.r, color.g, color.b);
             led_strip_refresh(s_strip);
         } else {
@@ -67,4 +82,9 @@ esp_err_t status_led_start(void)
         return ESP_ERR_NO_MEM;
     }
     return ESP_OK;
+}
+
+void status_led_flash(void)
+{
+    atomic_store(&s_flash_ticks, FLASH_TICKS);
 }
