@@ -94,17 +94,10 @@ static void on_hotkey(hotkey_event_t event)
     }
 }
 
-static void on_usb_report(const uint8_t *usb_report)
+/* 키 리포트 하나를 지금 슬롯의 기기 종류에 맞게 바꿔 보낸다. report는 바뀐다. */
+static void send_key_report(uint8_t *report)
 {
-    /* 어댑터를 조작하는 단축키를 먼저 걸러 낸다. 단축키로 쓴 키는 상대 기기에 보내지 않는다. */
-    uint8_t report[KEYMAP_REPORT_LEN];
-    const uint64_t now = now_ms();
-    portENTER_CRITICAL(&s_hotkey_lock);
-    const hotkey_event_t hotkey = hotkey_feed(&s_hotkey, now, usb_report, report);
-    portEXIT_CRITICAL(&s_hotkey_lock);
-    on_hotkey(hotkey);
-
-    /* 지금 슬롯에 지정된 기기 종류에 맞게 키를 바꾼다 (맥, iOS의 한/영 키 등) */
+    /* 맥, iOS의 한/영 키 등 */
     keymap_convert(slot_config_type(ble_kbd_slot()), report, report);
 
     /*
@@ -124,6 +117,25 @@ static void on_usb_report(const uint8_t *usb_report)
     } else if (err != ESP_OK) {
         ESP_LOGW(TAG, "블루투스 전송 실패: %s", esp_err_to_name(err));
     }
+}
+
+static void on_usb_report(const uint8_t *usb_report)
+{
+    /* 어댑터를 조작하는 단축키를 먼저 걸러 낸다. 단축키로 쓴 키와 조합키는 상대 기기에 보내지 않는다. */
+    uint8_t report[KEYMAP_REPORT_LEN];
+    uint8_t tap[KEYMAP_REPORT_LEN];
+    const uint64_t now = now_ms();
+    portENTER_CRITICAL(&s_hotkey_lock);
+    const hotkey_event_t hotkey = hotkey_feed(&s_hotkey, now, usb_report, report);
+    const bool has_tap = hotkey_take_tap(&s_hotkey, tap);
+    portEXIT_CRITICAL(&s_hotkey_lock);
+    on_hotkey(hotkey);
+
+    /* 쥐고 있던 오른쪽 Ctrl을 키 없이 뗐으면, 눌린 상태를 먼저 보내고 이어서 뗀 상태를 보낸다 */
+    if (has_tap) {
+        send_key_report(tap);
+    }
+    send_key_report(report);
 }
 
 /* 저장된 슬롯을 읽는다. 없거나 범위를 벗어나면 0. */

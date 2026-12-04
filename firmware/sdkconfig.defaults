@@ -13,6 +13,9 @@ CONFIG_BT_NIMBLE_NVS_PERSIST=y
 # 슬롯 3개에 여유를 둔 페어링 저장 수
 CONFIG_BT_NIMBLE_MAX_BONDS=6
 CONFIG_BT_NIMBLE_MAX_CCCDS=16
+# 키와 마우스 리포트가 쓰는 작은 전송 버퍼 묶음. 기본값 12칸은 리포트 6개 분량이라, 신호가 약한 상대 기기와는
+# 전달이 0.06초만 멈춰도 가득 차서 입력이 버려졌다. 큰 묶음(MSYS_2)에서는 빌려 오지 않는다.
+CONFIG_BT_NIMBLE_MSYS_1_BLOCK_COUNT=48
 
 # USB 호스트: 허브 뒤의 키보드를 인식하도록 허브 지원을 켠다
 CONFIG_USB_HOST_HUBS_SUPPORTED=y
