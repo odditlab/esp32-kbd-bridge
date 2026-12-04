@@ -32,10 +32,40 @@
 #define MOUSE_BUTTON_MASK 0x1F
 
 /*
- * 전송 버퍼(mbuf)가 이보다 적게 남으면 마우스 리포트를 보내지 않는다.
- * 버퍼가 바닥나면 ESP-IDF의 HID 코드가 assert로 보드를 재시작시킨다.
+ * 마우스 리포트는 앞서 보낸 것이 거의 다 나간 뒤에만 보낸다. 전송 버퍼에 마우스 리포트가
+ * MOUSE_MAX_QUEUED_REPORTS개를 넘게 줄 서지 않게 한다. 기다리는 동안의 움직임은 mouse_relay가 합쳐 둔다.
+ * 여기서 세는 것은 호스트 쪽 버퍼뿐이다. 블루투스 칩 안의 버퍼로 넘어간 리포트는 세지 못한다.
+ *
+ * 이유 1. 상대 기기가 받는 속도에 맞춘다. 마우스는 초당 100번 보내려 하는데, 윈도우 노트북은
+ * 연결 간격 15ms에 한 번에 하나씩만 가져가서 초당 약 66개만 받았다 (2026-12-04 측정). 남는 것을
+ * 버퍼에 쌓으면 포인터가 그만큼 늦게 따라오고, 전달이 잠깐 멈췄다 풀릴 때 한꺼번에 나가 튄다.
+ *
+ * 이유 2. 키보드 몫을 남긴다. NimBLE의 버퍼는 작은 묶음(MSYS_1)과 큰 묶음(MSYS_2)으로 나뉘고,
+ * 키와 마우스 리포트는 작은 묶음만 쓴다. 작은 묶음이 비어도 큰 묶음에서 빌려 오지 않는다
+ * (os_mbuf.c의 _os_msys_find_pool). 리포트 하나가 2칸을 쓴다. 신호가 약해 전달이 멈추면 리포트가
+ * 여기에 쌓이므로, 마우스가 다 써 버리면 키 리포트를 보낼 수 없다 (esp_hid가 "Unable to fetch
+ * protocol_mode"를 찍고 실패한다). 버퍼가 바닥나면 ESP-IDF의 HID 코드가 assert로 보드를
+ * 재시작시키기도 한다. 작은 묶음은 sdkconfig.defaults에서 48칸으로 늘렸고, 마우스가 쓰는
+ * 몇 칸을 뺀 나머지는 키보드가 쓴다.
+ *
+ * 작은 묶음을 키 리포트나 다른 통신이 쓰고 있을 때도 마우스는 쉰다. 키보드가 먼저다.
  */
-#define MIN_FREE_MBUFS 6
+#define MOUSE_MAX_QUEUED_REPORTS 2
+#define MBUFS_PER_REPORT 2
+#define MOUSE_MIN_FREE_SMALL_MBUFS \
+    (CONFIG_BT_NIMBLE_MSYS_1_BLOCK_COUNT - (MOUSE_MAX_QUEUED_REPORTS - 1) * MBUFS_PER_REPORT)
+_Static_assert(MOUSE_MIN_FREE_SMALL_MBUFS > 0 && MOUSE_MIN_FREE_SMALL_MBUFS <= CONFIG_BT_NIMBLE_MSYS_1_BLOCK_COUNT,
+               "마우스가 보낼 수 있으려면 기준이 작은 버퍼 묶음의 크기 안에 있어야 한다");
+
+/*
+ * 작은 묶음에 남은 칸 수. os_msys_num_free()는 두 묶음을 합쳐 세므로 큰 묶음의 전체 칸 수를 뺀다.
+ * 큰 묶음을 누가 쓰고 있으면 그만큼 실제보다 적게 나온다. 키보드에는 안전한 쪽이지만, 마우스는 기준이 빠듯해서
+ * 큰 묶음이 3칸 이상 쓰이는 동안에는 쉰다. 큰 묶음은 240바이트가 넘는 쓰기에만 쓰여서 이 펌웨어에서는 드물다.
+ */
+static int free_small_mbufs(void)
+{
+    return os_msys_num_free() - CONFIG_BT_NIMBLE_MSYS_2_BLOCK_COUNT;
+}
 
 /*
  * 블루투스 HID 기기는 배터리 잔량을 알려 주는데 기본값이 0%라 윈도우가 경고를 띄운다.
@@ -677,13 +707,62 @@ int ble_kbd_slot(void)
     return s_slot;
 }
 
+/* 연결을 끊기 전에 "모두 뗌"이 상대 기기로 나가기를 기다리는 최대 시간 */
+#define RELEASE_FLUSH_TIMEOUT_MS 200
+/* 다른 태스크가 보내던 리포트가 끝나기를 기다리는 시간, 그리고 버퍼가 비었는지 다시 보는 간격 */
+#define RELEASE_SETTLE_MS 10
+/* 버퍼를 떠난 리포트가 실제로 전파를 타는 데 주는 시간. 우리가 요청하는 연결 간격(15ms)의 두 배.
+ * 상대 기기가 더 긴 간격을 고르면 모자랄 수 있다 (그때는 "모두 뗌"이 전달되지 않은 채 끊긴다). */
+#define RELEASE_AIR_MS 30
+
+/*
+ * 상대 기기에 키와 마우스 버튼을 모두 뗀 것으로 알린다. 연결을 끊기 직전에 부른다.
+ *
+ * 슬롯을 바꾸는 순간에 눌려 있던 키나 버튼은 상대 기기에 눌린 것으로 전달돼 있고, 손을 떼는 것은
+ * 연결을 끊은 뒤라 전달되지 않는다. 윈도우는 그것을 눌린 채로 기억하고 있다가 이 슬롯으로 돌아왔을
+ * 때도 Shift가 눌린 것으로 다뤘다 (2026-12-04 사용자 확인. 그때는 단축키의 Ctrl과 Shift도 전달했다).
+ *
+ * 지금은 단축키의 조합키를 보내지 않지만(hotkey.c) 이 정리는 여전히 필요하다. 오른쪽 Ctrl보다 먼저 누른
+ * Shift, 이미 전달이 정해진 조합키, 누르고 있던 다른 키와 마우스 버튼, 화면에서 슬롯을 바꾸는 경우가 남는다.
+ *
+ * s_connected를 끈 뒤에 부른다. 그래야 다른 태스크가 이 뒤에 눌린 상태를 다시 보내지 못한다.
+ */
+static void release_inputs_before_leaving(void)
+{
+    /* 끄기 직전에 검사를 통과한 다른 태스크의 전송이 먼저 나가게 한다 */
+    vTaskDelay(pdMS_TO_TICKS(RELEASE_SETTLE_MS));
+
+    uint8_t keys[BLE_KBD_REPORT_LEN] = {0};
+    uint8_t mouse[MOUSE_REPORT_LEN] = {0};
+    const esp_err_t key_err = esp_hidd_dev_input_set(s_hid_dev, 0, REPORT_ID_KEYBOARD, keys, sizeof(keys));
+    const esp_err_t mouse_err = esp_hidd_dev_input_set(s_hid_dev, 0, REPORT_ID_MOUSE, mouse, sizeof(mouse));
+    if (key_err != ESP_OK || mouse_err != ESP_OK) {
+        /* 버퍼가 가득 찼거나 연결이 막 끊겼다. 더 할 수 있는 것이 없다. */
+        ESP_LOGW(TAG, "모두 뗌 전송 실패: 키 %s, 마우스 %s", esp_err_to_name(key_err), esp_err_to_name(mouse_err));
+        return;
+    }
+
+    /* 버퍼가 비면 리포트가 블루투스 칩으로 넘어간 것이다. 신호가 약하면 다 못 나갈 수 있어 기다림에 끝을 둔다. */
+    for (int waited = 0; waited < RELEASE_FLUSH_TIMEOUT_MS; waited += RELEASE_SETTLE_MS) {
+        if (free_small_mbufs() >= CONFIG_BT_NIMBLE_MSYS_1_BLOCK_COUNT) {
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(RELEASE_SETTLE_MS));
+    }
+    vTaskDelay(pdMS_TO_TICKS(RELEASE_AIR_MS));
+}
+
 /*
  * 현재 연결을 끊고 광고를 멈춘다. s_adv_mutex를 잡고 s_switching을 켠 상태에서 부른다.
  * 연결도 광고도 없는 상태가 되면 true. 광고를 멈추는 사이 들어온 연결까지 한 번 더 정리한다.
  */
 static bool go_idle(void)
 {
+    const bool was_connected = s_connected;
     s_connected = false;
+    if (was_connected && s_conn_handle != BLE_HS_CONN_HANDLE_NONE) {
+        release_inputs_before_leaving();
+    }
 
     for (int attempt = 0; attempt < 2; attempt++) {
         const uint16_t handle = s_conn_handle;
@@ -858,7 +937,7 @@ esp_err_t ble_kbd_send_mouse(uint8_t buttons, int16_t dx, int16_t dy, int8_t whe
     if (!s_connected || !s_hid_dev) {
         return ESP_ERR_INVALID_STATE;
     }
-    if (os_msys_num_free() < MIN_FREE_MBUFS) {
+    if (free_small_mbufs() < MOUSE_MIN_FREE_SMALL_MBUFS) {
         return ESP_ERR_NO_MEM;
     }
     uint8_t buffer[MOUSE_REPORT_LEN] = {
